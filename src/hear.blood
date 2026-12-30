@@ -1,0 +1,164 @@
+/// Mic: a drop that fills with what it hears, over the sound's spectrum.
+namespace drip.hear
+
+const BANDS: u64 = 21
+const SIZE: u32 = 512
+
+@repr(C)
+pub struct Hear {
+    re: [f32; 512]
+    im: [f32; 512]
+    wave: [f32; 384]   // three quarters of a sine turn, so cosine is an offset
+    pub bars: [f32; 21]
+    caps: [f32; 21]
+    pub db: f32
+    fill: f32
+    slow: f32
+    pub clap: f32      // 1 when something loud and sudden happened, then falling
+    claps: u32
+    ring: f32
+    fresh: bool
+}
+
+pub fn Hear.start(mut h: Hear) {
+    // A sine table without a library: rotate a vector by one step at a time.
+    let c: f32 = 1.0
+    let s: f32 = 0.0
+    for i in 0..384u64 {
+        h.wave[i] = s
+        let n = c * 0.99992470 - s * 0.01227154
+        s = s * 0.99992470 + c * 0.01227154
+        c = n
+    }
+    h.db = -90.0
+    h.slow = -90.0
+    h.ring = 9.0
+}
+
+/// Takes the latest 512 samples and turns them into 21 bars. A Hann window, then a radix-2 FFT in place.
+@overflow(wrap)
+pub fn Hear.take(mut h: Hear, pcm: [i16]) {
+    if pcm.len() != 512 { return }
+    let mean: f32 = 0.0
+    for x in pcm { mean += x.to_f32() }
+    mean = mean / 512.0
+    let power: f32 = 0.0
+    for i in 0..SIZE {
+        let v = (pcm[i].to_f32() - mean) / 32768.0
+        power += v * v
+        // Bit-reversed order, nine bits.
+        let r = ((i & 1) << 8u32) | ((i & 2) << 6u32) | ((i & 4) << 4u32) | ((i & 8) << 2u32) | (i & 16) | ((i & 32) >> 2u32) | ((i & 64) >> 4u32) | ((i & 128) >> 6u32) | (i >> 8u32)
+        h.re[r & 511u32] = v * (0.5 - 0.5 * h.wave[(i + 128) % 384u32 ])
+        h.im[r & 511u32] = 0.0
+    }
+    let len: u32 = 2
+    while len <= SIZE {
+        let half = len >> 1u32
+        let turn = SIZE / len
+        let k: u32 = 0
+        while k < half {
+            let c = h.wave[(k * turn + 128) & 511u32]
+            let s = h.wave[(k * turn) & 255u32]
+            let i = k
+            while i < SIZE {
+                let j = i + half
+                let xr = h.re[j] * c + h.im[j] * s
+                let xi = h.im[j] * c - h.re[j] * s
+                h.re[j] = h.re[i] - xr
+                h.im[j] = h.im[i] - xi
+                h.re[i] = h.re[i] + xr
+                h.im[i] = h.im[i] + xi
+                i += len
+            }
+            k += 1
+        }
+        len = len << 1u32
+    }
+    let from: f32 = 2.0
+    for b in 0..BANDS {
+        // Bands widen by a constant ratio: 125 Hz to 8 kHz.
+        let to = from * 1.2195
+        let a = from.to_u32()
+        let z = std.num.max(to.to_u32(), a + 1)
+        let e: f32 = 0.0
+        let i = a
+        while i < z && i < 256u32 {
+            e += h.re[i] * h.re[i] + h.im[i] * h.im[i]
+            i += 1
+        }
+        let level = std.f32.clamp((decibel(e / 16384.0) + 78.0) / 58.0, 0.0, 1.0)
+        h.bars[b] = std.f32.max(level, h.bars[b] * 0.86)
+        h.caps[b] = std.f32.max(h.bars[b], h.caps[b] - 0.008)
+        from = to
+    }
+    h.db = decibel(power / 512.0)
+    h.fresh = true
+}
+
+/// 10 log10(x), good to a tenth of a decibel: the exponent of the float and a parabola.
+@overflow(wrap)
+fn decibel(x: f32) -> f32 {
+    let v = std.f32.max(x, 0.000000001)
+    let e: f32 = 0.0
+    while v < 1.0 {
+        v *= 2.0
+        e -= 1.0
+    }
+    while v >= 2.0 {
+        v *= 0.5
+        e += 1.0
+    }
+    (e + (v - 1.0) * (1.34 - 0.34 * (v - 1.0))) * 3.0103
+}
+
+pub fn Hear.update(mut h: Hear, dt: f32) {
+    h.clap *= 1.0 - std.f32.min(dt * 5.0, 1.0)
+    h.ring += dt
+    if h.fresh {
+        h.fresh = false
+        if h.db > h.slow + 16.0 && h.db > -38.0 && h.ring > 0.25 {
+            h.clap = 1.0
+            h.claps += 1
+            h.ring = 0.0
+        }
+        h.slow += (h.db - h.slow) * 0.12
+    }
+    let want = std.f32.clamp((h.db + 66.0) / 50.0, 0.02, 1.0)
+    h.fill += (want - h.fill) * std.f32.min(dt * (if want > h.fill { 22.0 } else { 3.5 }), 1.0)
+}
+
+@overflow(wrap)
+pub fn Hear.draw(h: Hear, mut ink: [u8], top: i32, tables: [u32], art: [u8]) {
+    let cx = 184
+    let cy = 150
+    if h.ring < 1.1 {
+        let r = (h.ring * 430.0).to_i32() + 40
+        drip.gfx.ring(mut ink, top, tables, cx, cy, r, 70, 34 - (h.ring * 28.0).to_i32(), if h.ring < 0.2 { drip.gfx.CORAL } else { drip.gfx.RED })
+    }
+    if top + 16 > 60 && top < 220 {
+        let cut = ((1.0 - h.fill) * 150.0).to_i32()
+        let red = if h.clap > 0.5 { drip.gfx.BONE } else { drip.gfx.RED + (h.clap * 20.0).to_u32() }
+        drip.gfx.mask(mut ink, top, 131, 64, art, drip.art.DROP_L, 105, cut, 142u32)
+        drip.gfx.print(mut ink, top, 131, 64 + cut, art, drip.art.DROP_L + (cut * 105).to_u32(), 105, 150 - cut, red)
+    }
+    if top + 16 > 216 && top < 262 {
+        let v = std.num.clamp((-h.db + 0.5).to_i32(), 0, 99).to_u32()
+        drip.gfx.text(mut ink, top, 24, 222, art, drip.art.BIG, b"-", drip.gfx.TEXT, 0)
+        let w = drip.beat.number(mut ink, top, 42, 222, art, drip.art.BIG, v, drip.gfx.TEXT)
+        drip.gfx.text(mut ink, top, 46 + w, 236, art, drip.art.SMALL, b"dB", drip.gfx.DIM, 0)
+        let hot = h.clap > 0.35
+        if h.db > -16.0 { drip.gfx.stamp(mut ink, top, 255, 230, art, b"SCREAMING", if hot { drip.gfx.ROSE } else { drip.gfx.CORAL }, 1u32, false) }
+        else if h.db > -32.0 { drip.gfx.stamp(mut ink, top, 295, 230, art, b"VOICE", drip.gfx.RED, 2u32, false) }
+        else if h.db > -48.0 { drip.gfx.stamp(mut ink, top, 285, 230, art, b"MURMUR", drip.gfx.RED, 3u32, true) }
+        else { drip.gfx.stamp(mut ink, top, 275, 230, art, b"SILENCE", 170u32, 4u32, true) }
+    }
+    if top + 16 > 266 && top < 396 {
+        for b in 0..BANDS {
+            let x = 16 + b.to_i32() * 16
+            let tall = (h.bars[b] * 124.0).to_i32()
+            drip.gfx.hatch(mut ink, top, x, 270, 12, 124 - tall, 142u32)
+            drip.gfx.screen_v(mut ink, top, x, 394 - tall, 12, tall, drip.gfx.RED, 64, 26)
+            drip.gfx.rect(mut ink, top, x, 392 - (h.caps[b] * 122.0).to_i32(), 12, 2, drip.gfx.BONE)
+        }
+    }
+}

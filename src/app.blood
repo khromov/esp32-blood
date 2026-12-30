@@ -1,0 +1,282 @@
+/// The demo's frame: input, scenes and the bar that switches them. The C side calls `drip_update` once a frame, then
+/// `drip_draw` for each of the 28 strips, from both cores at once: drawing only reads the app.
+namespace drip
+
+pub const BEAT: u32 = 0
+pub const TILT: u32 = 1
+pub const MIC: u32 = 2
+pub const AIR: u32 = 3
+pub const SHOW: u32 = 4
+
+/// A finger, with the gestures a frame can hold.
+@repr(C) @derive(Copy)
+pub struct Finger {
+    pub down: bool = false
+    pub pressed: bool = false  // went down this frame
+    pub released: bool = false
+    pub tapped: bool = false   // released without having moved
+    pub moved: bool = false
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub x0: i32 = 0
+    pub y0: i32 = 0
+    pub dx: i32 = 0
+    pub dy: i32 = 0
+    pub held: f32 = 0.0        // seconds
+}
+
+@overflow(wrap)
+fn Finger.feel(mut f: Finger, word: u32, dt: f32) {
+    let down = word >> 31u32 != 0u32
+    f.pressed = down && !f.down
+    f.released = !down && f.down
+    f.dx = 0
+    f.dy = 0
+    if down {
+        let x = ((word >> 16u32) & 0xfffu32).to_i32()
+        let y = (word & 0xfffu32).to_i32()
+        if f.pressed {
+            f.x0 = x
+            f.y0 = y
+            f.moved = false
+            f.held = 0.0
+        } else {
+            f.dx = x - f.x
+            f.dy = y - f.y
+        }
+        f.x = x
+        f.y = y
+        let mx = x - f.x0
+        let my = y - f.y0
+        if mx * mx + my * my > 200 { f.moved = true }
+        f.held += dt
+    }
+    f.tapped = f.released && !f.moved && f.held < 0.5
+    f.down = down
+}
+
+pub fn Finger.inside(f: Finger, x: i32, y: i32, w: i32, h: i32) -> bool {
+    f.x >= x && f.x < x + w && f.y >= y && f.y < y + h
+}
+
+/// What the C side knows at the start of a frame.
+@repr(C) @derive(Copy)
+pub struct Input {
+    pub dt: f32
+    pub touch: u32
+    pub ax: f32   // gravity on the screen, in g: right and down are positive
+    pub ay: f32
+    pub az: f32
+    pub fps: u32  // in tenths
+    pub nets: u32
+    pub scan: u32 // 0 idle, 1 looking for networks, 2 for bluetooth
+    pub dropped: u32 // frames the panel had to show twice since the start
+    pub boot: u32    // the BOOT button is down
+}
+
+@repr(C)
+pub struct App {
+    pub scene: u32
+    pub next: u32
+    pub wipe: f32        // 0 to 1 while one scene covers another
+    pub time: f32
+    pub ticks: u32       // milliseconds
+    pub flash: f32       // the reds' kick flash, 1 to 0
+    pub gain: f32
+    pub nav: f32         // where the underline is, in tabs
+    pub finger: Finger
+    pub in: Input
+    pub heard: drip.link.Heard
+    pub beat: drip.beat.Beat
+    pub vessel: drip.vessel.Vessel
+    pub hear: drip.hear.Hear
+    pub air: drip.air.Air
+    pub show: drip.show.Show
+    pub screens: [u32; 1024]
+    boot_was: bool
+    shown_flash: u32
+    shown_gain: u32
+}
+
+@export("drip_start")
+pub fn drip_start(mut app: App, mut lut: [u16]) needs { Hw } {
+    if lut.len() != 4096 { return }
+    app.gain = 1.0
+    drip.gfx.screens(mut app.screens)
+    app.beat.start()
+    app.vessel.start()
+    app.hear.start()
+    app.show.start()
+    app.shown_flash = 0u32
+    app.shown_gain = 256u32
+    drip.gfx.palette(mut lut, 256u32, 0u32)
+    drip.link.put(drip.link.VOLUME, 200u32)
+    drip.link.put(drip.link.COLOR, 128u32)
+    app.enter(BEAT)
+}
+
+/// Tells the synth what a scene sounds like.
+fn App.enter(mut app: App, scene: u32) needs { Hw } {
+    app.scene = scene
+    app.gain = 1.0
+    if scene == SHOW {
+        app.show.start()
+        drip.link.put(drip.link.START, drip.link.get(drip.link.START) + 1)
+    }
+    let mode = if scene == BEAT { drip.link.BEAT } else if scene == TILT { drip.link.VESSEL } else if scene == AIR { drip.link.AIR } else if scene == SHOW { drip.link.REQUIEM } else { drip.link.SILENT }
+    drip.link.put(drip.link.MODE, mode)
+}
+
+pub fn App.go(mut app: App, scene: u32) {
+    if app.wipe > 0.0 || scene == app.scene { return }
+    app.next = scene
+    app.wipe = 0.0001
+}
+
+/// What the scene needs from the board: 1 the microphone, 2 wireless scans, 4 memory for the sky.
+/// `pack` holds the baked rays, `sky` the light they end in: empty unless the show runs.
+@export("drip_update")
+@overflow(wrap)
+pub fn drip_update(mut app: App, in: Input, mut lut: [u16], pack: [u32], mut sky: [u8]) -> u32 needs { Hw } {
+    if lut.len() != 4096 { return 0u32 }
+    app.in = in
+    let dt = std.f32.clamp(in.dt, 0.001, 0.05)
+    app.time += dt
+    app.ticks += (dt * 1000.0).to_u32()
+    app.finger.feel(in.touch, dt)
+    app.heard.listen()
+
+    // The BOOT button swaps the show and the drum pad; from anywhere else it starts the show.
+    let boot = in.boot != 0u32
+    if boot && !app.boot_was { app.go(if app.scene == SHOW { BEAT } else { SHOW }) }
+    app.boot_was = boot
+
+    if app.heard.hits & 1u32 != 0u32 { app.flash = 1.0 } else { app.flash *= 1.0 - dt * 7.0 }
+
+    if app.wipe > 0.0 {
+        let before = app.wipe
+        app.wipe += dt * 3.2
+        if before < 0.5 && app.wipe >= 0.5 {
+            let next = app.next
+            app.enter(next)
+        }
+        if app.wipe >= 1.0 { app.wipe = 0.0 }
+    } else {
+        if app.scene != SHOW && app.finger.tapped && app.finger.y0 > 404 && app.finger.y > 400 {
+            app.go(std.num.clamp((app.finger.x - 32) / 76, 0, 3).to_u32())
+        }
+        if app.scene == BEAT {
+            let f = app.finger
+            app.beat.update(f, app.heard, dt)
+            drip.link.put(drip.link.COLOR, (128.0 + std.f32.clamp(in.ax, -1.0, 1.0) * 127.0).to_u32())
+            if app.beat.ready { app.go(SHOW) }
+        }
+    }
+    let f = app.finger
+    if app.scene == TILT { app.vessel.update(f, in.ax, in.ay, dt) }
+    if app.scene == MIC { app.hear.update(dt) }
+    if app.scene == AIR { app.air.update(f, dt) }
+    if app.scene == SHOW {
+        app.hear.update(dt)
+        app.show.update(app.heard, f, in.ax, in.ay, app.hear.clap > 0.9, dt, pack, mut sky)
+        app.gain = app.show.gain
+        // Hold anywhere to leave early.
+        if app.show.over || (f.held > 1.2 && f.down && !f.moved && app.show.phase < 7u32) { app.go(BEAT) }
+    }
+    let target = if app.wipe > 0.0 { app.next } else { app.scene }
+    app.nav += (std.num.min(target, 3u32).to_f32() - app.nav) * std.f32.min(dt * 16.0, 1.0)
+
+    let flash = (app.flash * 11.0).to_u32()
+    let gain = (app.gain * 256.0).to_u32()
+    if flash != app.shown_flash || gain != app.shown_gain {
+        app.shown_flash = flash
+        app.shown_gain = gain
+        drip.gfx.palette(mut lut, gain, flash)
+    }
+    if app.scene == SHOW { return if app.show.phase == 5u32 { 5u32 } else { 4u32 } }
+    if app.scene == MIC { 1u32 } else if app.scene == AIR { 2u32 } else { 0u32 }
+}
+
+const TABS: [[u8; 4]; 4] = [b"beat", b"tilt", b"mic ", b"air "]
+const TAB_LEN: [i32; 4] = [36, 36, 27, 27]
+
+/// The bar along the bottom: plain words, the current one underlined with a torn red stroke.
+@overflow(wrap)
+fn nav(app: App, mut ink: [u8], top: i32, art: [u8]) {
+    if top + 16 <= 408 { return }
+    for i in 0..4u64 {
+        let x = 32 + i.to_i32() * 76 + (76 - TAB_LEN[i]) / 2
+        let on = i.to_u32() == app.scene
+        drip.gfx.text(mut ink, top, x, 412, art, drip.art.BODY, TABS[i], if on { drip.gfx.TEXT } else { drip.gfx.DIM }, 0)
+    }
+    let x = 32 + (app.nav * 76.0).to_i32() + 16
+    drip.gfx.torn(mut ink, top, x, 434, 44, 5, art, drip.gfx.RED, 3u32)
+}
+
+/// Draws one strip of 16 rows, starting at screen row `top`.
+@export("drip_draw")
+@overflow(wrap)
+pub fn drip_draw(app: App, top: i32, mut ink: [u8], art: [u8], pack: [u32], sky: [u8]) {
+    if ink.len() != 5888 { return }
+    drip.gfx.clear(mut ink, 0u32)
+    if app.scene == BEAT { app.beat.draw(app, mut ink, top, art) }
+    if app.scene == TILT {
+        app.vessel.draw(mut ink, top)
+        title(app, mut ink, top, art, b"some blood.", b"tilt it.", 0)
+    }
+    if app.scene == MIC {
+        app.hear.draw(mut ink, top, app.screens, art)
+        title(app, mut ink, top, art, b"a microphone.", b"clap.", 0)
+    }
+    if app.scene == AIR {
+        app.air.draw(mut ink, top, art)
+        let busy = if app.in.scan == 2u32 { b"bluetooth" } else { b"networks " }
+        title(app, mut ink, top, art, b"in the air:", busy, app.air.count.to_i32())
+    }
+    if app.scene == SHOW { app.show.draw(mut ink, top, app.screens, art, pack, sky) }
+    if app.scene != SHOW { nav(app, mut ink, top, art) }
+    if app.wipe > 0.0 {
+        // A roller of red ink crosses the sheet and takes the old picture with it.
+        let edge = (app.wipe * 2.0 * 400.0).to_i32()
+        if app.wipe < 0.5 { drip.gfx.torn(mut ink, top, -8, -8, edge, 464, art, drip.gfx.RED, 5u32) }
+        else { drip.gfx.torn(mut ink, top, edge - 408, -8, 800, 464, art, drip.gfx.RED, 6u32) }
+    }
+}
+
+/// Bytes the C side must set aside, zeroed, for an `App`.
+@export("drip_app_size")
+pub fn drip_app_size() -> u32 { std.mem.size_of<App>().to_u32() }
+
+/// A grey description, a red arrow and what to do about it. A number instead of the arrow when there is one.
+@overflow(wrap)
+fn title(app: App, mut ink: [u8], top: i32, art: [u8], what: [u8], act: [u8], count: i32) {
+    if top >= 56 { return }
+    drip.gfx.text(mut ink, top, 28, 26, art, drip.art.BODY, what, drip.gfx.DIM, 0)
+    let x = 28 + what.len().to_i32() * 9 + 9
+    if count > 0 {
+        let w = drip.beat.number(mut ink, top, x, 26, art, drip.art.BODY, count.to_u32(), drip.gfx.CORAL)
+        drip.gfx.text(mut ink, top, x + w + 9, 26, art, drip.art.BODY, act, drip.gfx.TEXT, 0)
+        return
+    }
+    let r: i32 = 0
+    while r < 9 {
+        drip.gfx.rect(mut ink, top, x, 32 + r, 1 + drip.gfx.imin(r, 8 - r) * 3 / 2, 1, drip.gfx.RED)
+        r += 1
+    }
+    drip.gfx.text(mut ink, top, x + 13, 26, art, drip.art.BODY, act, drip.gfx.TEXT, 0)
+}
+
+/// Straight to a scene, for the simulator and the serial console.
+@export("drip_goto")
+pub fn drip_goto(mut app: App, scene: u32) needs { Hw } {
+    app.wipe = 0.0
+    app.enter(scene)
+}
+
+/// The latest 512 samples from the microphone.
+@export("drip_hear")
+pub fn drip_hear(mut app: App, pcm: [i16]) { app.hear.take(pcm) }
+
+/// A network (kind 0) or Bluetooth device (kind 1) answered.
+@export("drip_found")
+pub fn drip_found(mut app: App, name: [u8], kind: u32, rssi: i32, key: u32) needs { Hw } { app.air.found(name, kind, rssi, key) }

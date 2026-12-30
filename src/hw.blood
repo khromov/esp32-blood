@@ -1,0 +1,30 @@
+/// What the C layer gives us. Everything here is a static inline or a thin wrapper in `port/port.h`; the drivers
+/// themselves are Blood.
+namespace drip
+
+pub extern service Hw {
+    /// One 32-bit volatile access. Peripheral registers, and the words an interrupt shares with a task.
+    fn reg_read(addr: u32) -> u32 = "hw_reg_read";
+    fn reg_write(addr: u32, value: u32) = "hw_reg_write";
+    /// A page of internal, DMA-capable RAM that interrupts and both cores share. Only touched through reg_*.
+    fn shared() -> u32 = "hw_shared";
+    /// Machine address of a strip buffer.
+    fn strip_addr(index: u32) -> u32 = "hw_strip_addr";
+    fn lock() = "hw_lock";
+    fn unlock() = "hw_unlock";
+    fn micros() -> u32 = "hw_micros";
+    fn delay_ms(ms: u32) = "hw_delay_ms";
+    /// A DMA transmit channel reserved with ESP-IDF, so its I2S driver never takes ours.
+    fn dma_claim() -> u32 = "hw_dma_claim";
+    /// 0 when the chip answered.
+    fn i2c_probe(dev: u32) -> u32 = "hw_i2c_probe";
+    fn i2c_write(dev: u32, reg: u32, value: u32) -> u32 = "hw_i2c_write";
+    fn i2c_read(dev: u32, reg: u32, mut out: [u8]) -> u32 = "hw_i2c_read";
+    fn log(what: [u8], value: u32) = "hw_log";
+}
+
+@inline(always)
+pub fn set_bits(addr: u32, bits: u32) needs { Hw } { Hw.reg_write(addr, Hw.reg_read(addr) | bits) }
+
+@inline(always)
+pub fn clear_bits(addr: u32, bits: u32) needs { Hw } { Hw.reg_write(addr, Hw.reg_read(addr) & (bits ^ 0xffff_ffffu32)) }

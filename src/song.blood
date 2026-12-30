@@ -1,0 +1,125 @@
+/// The scores. "Infinite Blood" is the hidden show's song from blood-lang.org (MIT, (c) 2026 Anomaly): 104 BPM, B
+/// Phrygian, transcribed from its pattern tables. Bars run from -3; the song ends before bar 22.
+namespace drip.song
+
+pub const FIRST_BAR: i32 = -3
+pub const END_BAR: i32 = 22
+pub const STEP_SAMPLES: f32 = 4615.3846
+
+/// 0 lead-in, 1 lock-in, 2 double time, 3 choir, 4 rain, 5 freeze, 6 return, 7 verdict.
+pub fn phase(bar: i32) -> u32 {
+    if bar < 0 { 0u32 } else if bar < 4 { 1u32 } else if bar < 8 { 2u32 } else if bar < 12 { 3u32 } else if bar < 18 { 4u32 } else if bar == 18 { 5u32 } else if bar == 19 { 6u32 } else { 7u32 }
+}
+
+fn velocity(c: u8) -> f32 {
+    if c == 'X' { 1.0 } else if c == 'x' { 0.78 } else if c == 'r' { 0.6 } else if c == 'o' { 0.55 } else if c == '-' { 0.3 } else { 0.0 }
+}
+
+const NONE: [u8; 16] = b"................"
+
+pub fn kick(bar: i32, step: u32) -> f32 {
+    let p: [u8; 16] = if bar == 20 && step == 0u32 { b"X..............." }
+        else if bar < 0 || bar > 17 { NONE }
+        else if bar == 3 { b"X...X...X...X.o." }
+        else if bar < 4 { b"X...X...X...X..." }
+        else if bar == 15 { b"X.o.X.o.X.o.X.oo" }
+        else if bar == 17 { b"X.o.X.o.X.ooXrrr" }
+        else if bar < 8 || bar > 13 { b"X.o.X.o.X.o.X.o." }
+        else if bar == 8 || bar == 10 { b"X.........X....." }
+        else if bar < 12 { b"X.........X...o." }
+        else if bar == 12 { b"X.......X......." }
+        else { b"X.......X.....o." }
+    velocity(p[step & 15u32])
+}
+
+pub fn snare(bar: i32, step: u32) -> f32 {
+    let p: [u8; 16] = if bar < 0 || bar > 17 { NONE }
+        else if bar == 5 || bar == 7 { b"....X.......X..-" }
+        else if bar < 8 { b"....X.......X..." }
+        else if bar < 14 { b"........X......." }
+        else if bar == 15 { b"....X.......X.rr" }
+        else if bar == 17 { b"....X...X...X.X." }
+        else { b"....X.......X..." }
+    velocity(p[step & 15u32])
+}
+
+pub fn hat(bar: i32, step: u32) -> f32 {
+    let p: [u8; 16] = if bar < 0 || bar > 17 { NONE }
+        else if bar < 4 { b"o-x-o-x-o-x-o-x-" }
+        else if bar < 8 || bar > 13 { b"xoxoxoxoxoxoxoxo" }
+        else if bar < 12 { b"-...-...-...-..." }
+        else { b"-.o.-.o.-.o.-.o." }
+    velocity(p[step & 15u32])
+}
+
+pub fn open_hat(bar: i32, step: u32) -> f32 {
+    let p: [u8; 16] = if (bar >= 4 && bar < 8) || (bar > 13 && bar < 18) { b"..o...o...o...o." } else if bar >= 0 && bar < 4 { b"..............o." } else { NONE }
+    velocity(p[step & 15u32])
+}
+
+pub fn taiko(bar: i32, step: u32) -> f32 {
+    let p: [u8; 16] = if bar == 12 { b"x.....-...x....." } else if bar == 13 { b"x.....-...x.-.x-" } else if bar == 16 { b"x.......x......." } else if bar == 17 { b"x.......x...x.x." } else { NONE }
+    velocity(p[step & 15u32])
+}
+
+/// Bass as steps up from A1 (33), 'a' to 'f'; '.' lets the last note ring.
+pub fn bass(bar: i32, step: u32) -> u32 {
+    let p: [u8; 16] = if bar < -2 || bar > 20 || bar == 18 || bar == 19 { NONE }
+        else if bar == -2 { b"c..............." }
+        else if bar == -1 { b"d.......c......." }
+        else if bar == 0 || bar == 3 { b"c..c..c...c...c." }
+        else if bar == 1 { b"d..d..d...d...d." }
+        else if bar == 2 { b"a..a..a...a...a." }
+        else if bar < 8 || (bar > 13 && bar < 18) { b"c.c.d.d.f.f.c.a." }
+        else if bar == 9 { b"d..............." }
+        else if bar == 11 { b"c...........a..." }
+        else if bar == 12 { b"c.......c......." }
+        else if bar == 13 { b"d.......d.....c." }
+        else { b"c..............." }
+    let c = p[step & 15u32]
+    if c == '.' { 0u32 } else { 33u32 + (c - 'a').to_u32() }
+}
+
+const ORDER: [u8; 16] = [0, 1, 2, 3, 2, 1, 0, 1, 2, 3, 2, 1, 0, 1, 2, 3]
+const ARP_BM: [u8; 4] = [59, 62, 66, 67]
+const ARP_C: [u8; 4] = [60, 64, 67, 71]
+const ARP_A: [u8; 4] = [57, 61, 64, 69]
+
+pub fn arp(bar: i32, step: u32) -> u32 {
+    let i = ORDER[step & 15u32]
+    if bar >= 4 && bar < 8 { return (if bar == 5 { ARP_C[i] } else if bar == 7 { ARP_A[i] } else { ARP_BM[i] }).to_u32() }
+    if bar == 12 || bar == 13 { return if step & 1u32 == 1u32 { 0u32 } else if bar == 13 { ARP_C[i].to_u32() } else { ARP_BM[i].to_u32() } }
+    if bar > 13 && bar < 18 { return 12u32 + (if bar & 1 == 1 { ARP_C[i] } else { ARP_BM[i] }).to_u32() }
+    0u32
+}
+
+/// The hook: note, and how many steps it holds in the next byte; bit 16 slides into it from a semitone above.
+pub fn hook(bar: i32, step: u32) -> u32 {
+    let fury = bar > 13 && bar < 18
+    if !(bar >= 4 && bar < 8) && !fury { return if bar == 9 && step == 12u32 { 0x1024au32 } else if bar == 9 && step == 14u32 { 0x447u32 } else { 0u32 } }
+    let bm = bar == 4 || bar == 6 || bar == 14 || bar == 16
+    if bm {
+        return if step == 0u32 { 0x1054au32 } else if step == 6u32 { 0x132u32 } else if step == 9u32 { 0x13bu32 } else if step == 11u32 { if fury { 0x24au32 } else if bar == 6 { 0x446u32 } else { 0x447u32 } } else if step == 13u32 && fury { 0x347u32 } else { 0u32 }
+    }
+    if bar == 7 { return if step == 0u32 { 0x10545u32 } else if step == 6u32 { 0x13bu32 } else if step == 9u32 { 0x132u32 } else { 0u32 } }
+    if bar == 17 { return if step == 0u32 { 0x1034au32 } else if step == 3u32 { 0x347u32 } else if step == 6u32 { 0x132u32 } else if step == 9u32 { 0x13bu32 } else if step == 11u32 { 0x546u32 } else { 0u32 } }
+    if fury { return if step == 0u32 { 0x10447u32 } else if step == 5u32 { 0x132u32 } else if step == 7u32 { 0x13bu32 } else if step == 10u32 { 0x10445u32 } else if step == 14u32 { 0x133u32 } else { 0u32 } }
+    if step == 1u32 { 0x13bu32 } else if step == 3u32 { 0x132u32 } else if step == 6u32 { 0x10547u32 } else if step == 12u32 { 0x132u32 } else if step == 14u32 { 0x133u32 } else { 0u32 }
+}
+
+const MOTIF: [u8; 8] = [59, 62, 66, 67, 66, 62, 59, 54]
+
+/// The glowing motif under the lead-in and the first four bars.
+pub fn glow(bar: i32, step: u32) -> u32 {
+    if bar > 3 || step & 1u32 == 1u32 { 0u32 } else { MOTIF[(step >> 1u32) & 7u32].to_u32() + 12u32 }
+}
+
+const CHORDS: [[u8; 4]; 5] = [[47, 54, 62, 66], [48, 55, 64, 67], [45, 52, 61, 64], [47, 50, 54, 67], [47, 54, 63, 66]]
+const CHORD_OF: [u8; 25] = [9, 1, 3, 0, 1, 2, 3, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 1, 0, 3, 9, 9, 4, 4]
+
+/// The pad's chord in a bar, or `.None` when it is silent.
+pub fn chord(bar: i32) -> Option<[u8; 4]> {
+    let i = std.num.clamp(bar + 3, 0, 24).to_u32()
+    let c = CHORD_OF[i]
+    if c > 4 { .None } else { .Some(CHORDS[c]) }
+}

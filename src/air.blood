@@ -1,0 +1,100 @@
+/// Air: every network and Bluetooth device in range, as a list that flies and bounces.
+namespace drip.air
+
+const MAX: u64 = 40
+const ROW: i32 = 46
+const TOP: i32 = 62
+const VIEW: i32 = 342
+
+@repr(C) @derive(Copy)
+pub struct Item {
+    name: [u8; 24]
+    len: u32
+    kind: u32       // 0 a network, 1 a Bluetooth device
+    rssi: i32
+    key: u32
+    age: f32
+    seen: f32
+}
+
+@repr(C)
+pub struct Air {
+    items: [Item; 40]
+    pub count: u32
+    scroll: f32
+    speed: f32
+    pings: u32
+}
+
+/// Something answered. The same `key` updates its row.
+@overflow(wrap)
+pub fn Air.found(mut a: Air, name: [u8], kind: u32, rssi: i32, key: u32) needs { drip.Hw } {
+    let i: u32 = 0
+    while i < a.count && i < 40u32 {
+        if a.items[i].key == key && a.items[i].kind == kind {
+            a.items[i].rssi = rssi
+            a.items[i].seen = 0.0
+            return
+        }
+        i += 1
+    }
+    if a.count >= 40u32 { return }
+    let it = Item { name: [' '; 24], len: std.num.min(name.len(), 24).to_u32(), kind, rssi, key, age: 0.0, seen: 0.0 }
+    for k in 0..it.len.to_u64() { it.name[k] = name[k] }
+    a.items[a.count] = it
+    a.count += 1
+    a.pings += 1
+    // Nearer things ring higher.
+    let note = if rssi > -55 { 78u32 } else if rssi > -70 { 74u32 } else if rssi > -82 { 71u32 } else { 66u32 }
+    drip.link.put(drip.link.NOTE, (a.pings << 16u32) | note)
+}
+
+@overflow(wrap)
+pub fn Air.update(mut a: Air, f: drip.Finger, dt: f32) {
+    for i in 0..MAX {
+        a.items[i].age += dt
+        a.items[i].seen += dt
+    }
+    let most = std.f32.max((a.count.to_i32() * ROW - VIEW).to_f32(), 0.0)
+    if f.down && f.y0 > TOP && f.y0 < 404 {
+        let over = a.scroll < 0.0 || a.scroll > most
+        a.scroll -= f.dy.to_f32() * (if over { 0.4 } else { 1.0 })
+        a.speed = a.speed * 0.6 - f.dy.to_f32() / dt * 0.4
+    } else {
+        a.scroll += a.speed * dt
+        a.speed *= 1.0 - std.f32.min(dt * 2.4, 1.0)
+        let edge = if a.scroll < 0.0 { 0.0 } else if a.scroll > most { most } else { a.scroll }
+        if edge != a.scroll {
+            a.speed *= 1.0 - std.f32.min(dt * 14.0, 1.0)
+            a.scroll += (edge - a.scroll) * std.f32.min(dt * 12.0, 1.0)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Air.draw(a: Air, mut ink: [u8], top: i32, art: [u8]) {
+    if top + 16 <= TOP || top >= TOP + VIEW { return }
+    let first = drip.gfx.imax((a.scroll.to_i32() + top - TOP) / ROW, 0).to_u32()
+    for i in first..std.num.min(first + 2, a.count) {
+        let it = a.items[i]
+        let slide = if it.age < 0.35 { ((0.35 - it.age) * (0.35 - it.age) * 2600.0).to_i32() } else { 0 }
+        let x = 20 + slide
+        let y = TOP + i.to_i32() * ROW - a.scroll.to_i32()
+        let near = std.num.clamp((it.rssi + 100) * 64 / 65, 2, 64)
+        drip.gfx.text(mut ink, top, x, y + 2, art, drip.art.BODY, it.name[0..it.len.to_u64()], if it.seen > 25.0 { drip.gfx.DIM } else { drip.gfx.TEXT }, 0)
+        if it.kind == 0u32 { drip.gfx.stamp(mut ink, top, 298 + slide, y + 3, art, b"WIFI", drip.gfx.RED, i, false) }
+        else { drip.gfx.stamp(mut ink, top, 308 + slide, y + 3, art, b"BLE", drip.gfx.CORAL, i, true) }
+        // Signal: a dithered bar over grey hatching.
+        let w = near * 4
+        drip.gfx.hatch(mut ink, top, x + w, y + 27, 256 - w, 8, 146u32)
+        drip.gfx.screen(mut ink, top, x, y + 27, w, 8, drip.gfx.RED, 24, 66)
+        drip.gfx.text(mut ink, top, 298 + slide, y + 24, art, drip.art.SMALL, b"-", drip.gfx.DIM, 0)
+        let n = drip.beat.number(mut ink, top, 305 + slide, y + 24, art, drip.art.SMALL, std.num.max(-it.rssi, 0).to_u32(), drip.gfx.DIM)
+        drip.gfx.text(mut ink, top, 308 + slide + n, y + 24, art, drip.art.SMALL, b"dBm", drip.gfx.FAINT, 0)
+    }
+    drip.gfx.rect(mut ink, top, 0, 0, 368, TOP, 0u32)
+    drip.gfx.rect(mut ink, top, 0, TOP + VIEW, 368, 448 - TOP - VIEW, 0u32)
+    // Rows slide under the header and the tabs without a hard edge.
+    drip.gfx.screen_v(mut ink, top, 0, TOP, 368, 8, 0u32, 60, 0)
+    drip.gfx.screen_v(mut ink, top, 0, TOP + VIEW - 10, 368, 10, 0u32, 0, 62)
+}

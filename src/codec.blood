@@ -1,0 +1,47 @@
+/// The ES8311 codec: speaker and microphone. Register values as in Espressif's driver (Apache-2.0) and Halo (MIT).
+namespace drip.codec
+
+const CHIP: u32 = 0x18
+
+fn set(reg: u32, v: u32) needs { drip.Hw } { let _ = drip.Hw.i2c_write(CHIP, reg, v) }
+
+fn change(reg: u32, keep: u32, v: u32) needs { drip.Hw } {
+    let b: [u8; 1] = [0]
+    let _ = drip.Hw.i2c_read(CHIP, reg, mut b)
+    set(reg, (b[0].to_u32() & keep) | v)
+}
+
+/// Needs its master clock running: 256 times the sample rate. True when the chip answered.
+@export("drip_codec_init")
+pub fn drip_codec_init() -> bool needs { drip.Hw } {
+    if drip.Hw.i2c_probe(CHIP) != 0u32 { return false }
+    set(0x00u32, 0x1fu32)
+    set(0x00u32, 0x00u32)
+    set(0x00u32, 0x80u32)
+    set(0x01u32, 0x3fu32)
+    change(0x06u32, 0xdfu32, 0u32)    // bit clock not inverted
+    change(0x02u32, 0x07u32, 0u32)
+    set(0x03u32, 0x10u32)
+    set(0x04u32, 0x10u32)
+    set(0x05u32, 0x00u32)
+    change(0x06u32, 0xe0u32, 0x03u32) // bit clock: a quarter of the master clock
+    change(0x07u32, 0xc0u32, 0u32)    // word clock: a 256th
+    set(0x08u32, 0xffu32)
+    change(0x00u32, 0xbfu32, 0u32)    // the ESP32 leads the bus
+    set(0x09u32, 0x0cu32)
+    set(0x0au32, 0x0cu32)             // 16 bits both ways
+    set(0x0du32, 0x01u32)
+    set(0x0eu32, 0x02u32)
+    set(0x12u32, 0x00u32)
+    set(0x13u32, 0x10u32)
+    set(0x1cu32, 0x6au32)
+    set(0x37u32, 0x08u32)
+    set(0x32u32, 0xbfu32)             // speaker at 0 dB
+    // Microphone: its bias at the value that keeps the display bus out of it, preamplifier 15 dB, digital gain 24 dB.
+    set(0x11u32, 0x7fu32)
+    set(0x14u32, 0x15u32)
+    set(0x15u32, 0x40u32)
+    set(0x16u32, 0x24u32)
+    set(0x17u32, 0xc5u32)
+    true
+}

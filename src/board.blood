@@ -1,0 +1,96 @@
+/// The chips on the board's I2C bus: IO expander, power chip, touch and motion sensor.
+namespace drip.board
+
+const EXPANDER: u32 = 0x20
+const POWER: u32 = 0x34
+const MOTION: u32 = 0x6b
+const TOUCH_V2: u32 = 0x15
+const TOUCH_V1: u32 = 0x38
+
+/// One register, or `.None` when the chip did not answer: a failed read must never be written back as zero.
+fn read1(dev: u32, reg: u32) -> Option<u32> needs { drip.Hw } {
+    let b: [u8; 1] = [0]
+    if drip.Hw.i2c_read(dev, reg, mut b) == 0u32 { return .Some(b[0].to_u32()) }
+    if drip.Hw.i2c_read(dev, reg, mut b) == 0u32 { return .Some(b[0].to_u32()) }
+    .None
+}
+
+/// Changes only `mask` bits, and only after a good read.
+fn update(dev: u32, reg: u32, mask: u32, value: u32) -> bool needs { drip.Hw } {
+    let .Some(old) = read1(dev, reg) else { return false }
+    let new = (old & (mask ^ 255u32)) | value
+    if new == old { return true }
+    drip.Hw.i2c_write(dev, reg, new) == 0u32
+}
+
+/// Powers the panel, releases the resets and finds out which board this is.
+/// Returns the touch chip's address: 0x15 on revision 2, 0x38 on revision 1, 0 when neither answered.
+@export("drip_board_init")
+pub fn drip_board_init() -> u32 needs { drip.Hw } {
+    // Outputs 0 to 2 are panel reset, panel power and touch reset; 7 is the card's chip select. Levels before directions.
+    let _ = drip.Hw.i2c_write(EXPANDER, 0x01u32, 0x80u32)
+    let _ = drip.Hw.i2c_write(EXPANDER, 0x03u32, 0x78u32)
+    drip.Hw.delay_ms(20u32)
+    let _ = drip.Hw.i2c_write(EXPANDER, 0x01u32, 0x87u32)
+    drip.Hw.delay_ms(150u32)
+    for _ in 0..5u32 {
+        if drip.Hw.i2c_probe(TOUCH_V2) == 0u32 { return TOUCH_V2 }
+        if drip.Hw.i2c_probe(TOUCH_V1) == 0u32 { return TOUCH_V1 }
+        drip.Hw.delay_ms(20u32)
+    }
+    0u32
+}
+
+/// The codec's analog supply (AXP2101 ALDO1, 3.3 V). It survives a reset of the ESP32, so another firmware may have
+/// left it off. Only this one rail is touched: DCDC1 in register 0x80 feeds the whole board.
+@export("drip_audio_power")
+pub fn drip_audio_power() -> bool needs { drip.Hw } {
+    update(POWER, 0x92u32, 0x1fu32, 28u32) && update(POWER, 0x90u32, 0x01u32, 0x01u32)
+}
+
+@export("drip_touch_init")
+pub fn drip_touch_init(chip: u32) needs { drip.Hw } {
+    if chip == TOUCH_V2 {
+        let _ = drip.Hw.i2c_write(chip, 0xfau32, 0x40u32) // a report every frame while touched
+        let _ = drip.Hw.i2c_write(chip, 0xfeu32, 0x01u32) // no low-power scan
+    } else if chip == TOUCH_V1 {
+        let _ = drip.Hw.i2c_write(chip, 0xa4u32, 0x01u32)
+    }
+}
+
+/// Bit 31 set while a finger is down, then x in bits 16 to 27 and y in bits 0 to 11.
+@export("drip_touch_read")
+@overflow(wrap)
+pub fn drip_touch_read(chip: u32) -> u32 needs { drip.Hw } {
+    let b: [u8; 5] = [0; 5]
+    if drip.Hw.i2c_read(chip, 0x02u32, mut b) != 0u32 { return 0u32 }
+    let fingers = b[0].to_u32() & 15u32
+    if fingers == 0u32 || fingers > 2u32 || (chip == TOUCH_V1 && b[1] >> 6 == 1) { return 0u32 }
+    let x = ((b[1].to_u32() & 15u32) << 8u32) | b[2].to_u32()
+    let y = ((b[3].to_u32() & 15u32) << 8u32) | b[4].to_u32()
+    0x8000_0000u32 | (std.num.min(x, 367u32) << 16u32) | std.num.min(y, 447u32)
+}
+
+/// Accelerometer on: 4 g range, 125 Hz.
+@export("drip_motion_init")
+pub fn drip_motion_init() -> bool needs { drip.Hw } {
+    if read1(MOTION, 0x00u32) != Option<u32>.Some(5u32) { return false }
+    let _ = drip.Hw.i2c_write(MOTION, 0x60u32, 0xb0u32) // reset
+    drip.Hw.delay_ms(20u32)
+    let _ = drip.Hw.i2c_write(MOTION, 0x02u32, 0x40u32) // addresses count up
+    let _ = drip.Hw.i2c_write(MOTION, 0x03u32, 0x16u32)
+    let _ = drip.Hw.i2c_write(MOTION, 0x06u32, 0x01u32) // low-pass filter on the accelerometer
+    drip.Hw.i2c_write(MOTION, 0x08u32, 0x01u32) == 0u32
+}
+
+/// Acceleration in 1/8192 g along the chip's x, y and z.
+@export("drip_motion_read")
+@overflow(wrap)
+pub fn drip_motion_read(mut out: [i32]) -> bool needs { drip.Hw } {
+    let b: [u8; 6] = [0; 6]
+    if out.len() < 3 || drip.Hw.i2c_read(MOTION, 0x35u32, mut b) != 0u32 { return false }
+    for i in 0..3u64 {
+        out[i] = ((b[i * 2].to_u32() | (b[i * 2 + 1].to_u32() << 8u32)) << 16u32).to_i32() >> 16i32
+    }
+    true
+}

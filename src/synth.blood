@@ -1,0 +1,542 @@
+/// The synth: every sound is made here, 64 samples (2 ms) at a time, 32 kHz mono. No heap and no samples. Each voice
+/// adds its block to a mix and to what it sends to the echo and the room; a silent voice costs nothing.
+namespace drip.synth
+
+pub const RATE: f32 = 32000.0
+const N: u64 = 64
+const PHASE_PER_HZ: f32 = 134217.728
+const HALF: f32 = 0.0000000004656612873
+const SEMI: [f32; 12] = [8.1757989, 8.6619572, 9.1770240, 9.7227182, 10.3008612, 10.9133822, 11.5623257, 12.2498574, 12.9782718, 13.7500000, 14.5676175, 15.4338532]
+
+@repr(C) @derive(Copy)
+pub struct Svf { ic1: f32, ic2: f32, a1: f32, a2: f32, a3: f32 }
+
+@repr(C) @derive(Copy)
+pub struct Drum { ph: u32, amp: f32, fall: f32, sweep: f32, base: f32, range: f32, click: f32 }
+
+@repr(C) @derive(Copy)
+pub struct Noise { amp: f32, fall: f32, tone: Svf, ph: u32, body: f32, inc: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Tone { ph: u32, inc: u32, amp: f32, fall: f32, env: f32, f: Svf }
+
+@repr(C) @derive(Copy)
+pub struct Fm { ph: u32, mod_ph: u32, inc: u32, target: u32, ratio: f32, amp: f32, fall: f32, index: f32, index_fall: f32, hold: u32 }
+
+@repr(C)
+pub struct Synth {
+    mode: u32
+    block: u32
+    left: f32          // samples to the next step
+    step: u32
+    bar: i32
+    stepped: bool      // a step began in this block
+    now_step: u32
+    now_bar: i32
+    taps: u32
+    notes: u32
+    starts: u32
+    hits: u32
+    seed: u32
+    kick: Drum
+    snare: Noise
+    hat: Noise
+    bass: Tone
+    arp: Tone
+    lead: Fm
+    bells: [Fm; 3]
+    bell_next: u32
+    pad_ph: [u32; 8]
+    pad_inc: [u32; 8]
+    pad_amp: f32
+    pad_to: f32
+    pad_open: f32
+    pad_f: Svf
+    rise: f32          // the riser before the verdict, 0 to 1
+    rise_f: Svf
+    delay_at: u32
+    delay_len: u32
+    delay_lp: f32
+    verb_at: [u32; 4]
+    verb_lp: [f32; 4]
+    duck: f32
+    hp_x: f32
+    hp_y: f32
+    volume: f32
+}
+
+@export("drip_audio_size")
+pub fn drip_audio_size() -> u32 { std.mem.size_of<Synth>().to_u32() }
+
+@export("drip_audio_start")
+pub fn drip_audio_start(mut s: Synth) {
+    s.seed = 2463534242u32
+    s.duck = 1.0
+    s.mode = 99u32
+    s.delay_len = 12000u32
+    for i in 0..8u64 { s.pad_ph[i] = i.to_u32() * 500000000u32 }
+}
+
+fn hz(midi: u32) -> f32 { SEMI[midi % 12u32] * (1u32 << (midi / 12u32)).to_f32() }
+fn inc(midi: u32) -> u32 { (hz(midi) * PHASE_PER_HZ).to_u32() }
+
+/// `sin(2 pi phase / 2^32)` within 0.12%.
+@inline(always)
+fn sine(ph: u32) -> f32 {
+    let x = ph.to_i32().to_f32() * HALF
+    let y = 4.0 * (x - x * x.abs())
+    y + 0.225 * (y * y.abs() - y)
+}
+
+/// A saw whose step is smoothed over two samples; `inv` is one over the phase increment.
+@inline(always)
+@overflow(wrap)
+fn saw(ph: u32, step: u32, inv: f32) -> f32 {
+    let naive = ph.to_i32().to_f32() * HALF
+    let t = ph ^ 0x8000_0000u32
+    if t < step {
+        let u = t.to_f32() * inv
+        return naive + 1.0 - u * (2.0 - u)
+    }
+    let b = 0u32 - t
+    if b <= step && t != 0u32 {
+        let u = b.to_f32() * inv
+        return naive - 1.0 + u * (2.0 - u)
+    }
+    naive
+}
+
+/// A filter at `f` Hz with damping `k`: 2 is flat, 0.3 rings.
+fn Svf.tune(mut v: Svf, f: f32, k: f32) {
+    let x = 3.14159265 * std.f32.clamp(f, 20.0, 9000.0) / RATE
+    let g = x * (1.0 + x * x * (0.3333333 + x * x * 0.1333333))
+    v.a1 = 1.0 / (1.0 + g * (g + k))
+    v.a2 = g * v.a1
+    v.a3 = g * v.a2
+}
+
+/// Low-pass and band-pass outputs of one sample.
+@inline(always)
+fn Svf.run(mut v: Svf, x: f32) -> (f32, f32) {
+    let v3 = x - v.ic2
+    let v1 = v.a1 * v.ic1 + v.a2 * v3
+    let v2 = v.ic2 + v.a2 * v.ic1 + v.a3 * v3
+    v.ic1 = v1 + v1 - v.ic1
+    v.ic2 = v2 + v2 - v.ic2
+    (v2, v1)
+}
+
+@inline(always)
+@overflow(wrap)
+fn random(seed: u32) -> u32 {
+    let a = seed ^ (seed << 13u32)
+    let b = a ^ (a >> 17u32)
+    b ^ (b << 5u32)
+}
+
+// ---- voices ----
+
+@overflow(wrap)
+fn Drum.add(mut d: Drum, mut out: [f32], mut room: [f32], seed: u32, send: f32) {
+    if d.amp < 0.0005 { return }
+    let v = d
+    let r = seed
+    for i in 0..N {
+        v.sweep *= 0.9978
+        v.amp *= v.fall
+        v.click *= 0.982
+        v.ph += ((v.base + v.range * v.sweep * v.sweep) * PHASE_PER_HZ).to_u32()
+        r = random(r)
+        let x = sine(v.ph) * v.amp
+        let y = x * (1.45 - 0.45 * x * x) + r.to_i32().to_f32() * HALF * v.click * 0.22
+        out[i] += y
+        room[i] += y * send
+    }
+    d = v
+}
+
+@overflow(wrap)
+fn Noise.add(mut n: Noise, mut out: [f32], mut room: [f32], seed: u32, high: bool, send: f32) {
+    if n.amp < 0.0005 { return }
+    let v = n
+    let r = seed
+    for i in 0..N {
+        r = random(r)
+        let w = r.to_i32().to_f32() * HALF
+        let (low, band) = v.tone.run(w)
+        v.amp *= v.fall
+        let y = if high { (w - low) * v.amp } else {
+            v.ph += v.inc
+            v.body *= 0.9975
+            band * v.amp * 1.5 + sine(v.ph) * v.body
+        }
+        out[i] += y
+        room[i] += y * send
+    }
+    n = v
+}
+
+@overflow(wrap)
+fn Tone.add(mut t: Tone, mut out: [f32], mut echo: [f32], sub: f32, send: f32) {
+    if t.amp < 0.0005 || t.inc == 0u32 { return }
+    let v = t
+    let inv = 1.0 / v.inc.to_f32()
+    for i in 0..N {
+        v.ph += v.inc
+        v.amp *= v.fall
+        let square = if v.ph >> 31u32 == 0u32 { sub } else { -sub }
+        let (low, _) = v.f.run(saw(v.ph, v.inc, inv) * 0.75 + square)
+        let x = low * v.amp
+        // Folded a little: a small speaker plays the harmonics, and the ear fills in the note.
+        let y = x * (1.7 - 0.5 * x * x)
+        out[i] += y
+        echo[i] += y * send
+    }
+    t = v
+}
+
+@overflow(wrap)
+fn Fm.add(mut f: Fm, mut out: [f32], mut echo: [f32], level: f32, send: f32) {
+    if f.amp < 0.0005 { return }
+    let v = f
+    let m = (v.inc.to_f32() * v.ratio).to_u32()
+    for i in 0..N {
+        v.mod_ph += m
+        v.ph += v.inc
+        let bend = (sine(v.mod_ph) * v.index * 600000000.0).to_i32().to_u32()
+        let y = sine(v.ph + bend) * v.amp * level
+        out[i] += y
+        echo[i] += y * send
+        v.amp *= v.fall
+    }
+    v.index *= v.index_fall
+    // Glide towards the note it was asked for.
+    v.inc = (v.inc.to_f32() + (v.target.to_f32() - v.inc.to_f32()) * 0.12).to_u32()
+    f = v
+}
+
+@overflow(wrap)
+fn Synth.pad(mut s: Synth, mut out: [f32], mut room: [f32]) {
+    s.pad_amp += (s.pad_to - s.pad_amp) * 0.006
+    if s.pad_amp < 0.0005 { return }
+    let f = s.pad_f
+    let sum: [f32; 64] = [0.0; 64]
+    for k in 0..8u64 {
+        let step = s.pad_inc[k]
+        if step != 0u32 {
+            let inv = 1.0 / step.to_f32()
+            let ph = s.pad_ph[k]
+            for i in 0..N {
+                ph += step
+                sum[i] += saw(ph, step, inv)
+            }
+            s.pad_ph[k] = ph
+        }
+    }
+    let g = s.pad_amp
+    for i in 0..N {
+        let (low, _) = f.run(sum[i])
+        out[i] += low * g
+        room[i] += low * g * 0.5
+    }
+    s.pad_f = f
+}
+
+// ---- what starts them ----
+
+fn Synth.hit_kick(mut s: Synth, v: f32, base: f32, range: f32, fall: f32) {
+    s.kick = Drum { ph: 0u32, amp: v, fall, sweep: 1.0, base, range, click: v }
+    s.duck = 1.0 - 0.75 * v
+    s.hits = s.hits | 1u32
+}
+
+fn Synth.hit_snare(mut s: Synth, v: f32, fall: f32) {
+    s.snare.amp = v * 0.9
+    s.snare.fall = fall
+    s.snare.body = v * 0.7
+    s.snare.ph = 0u32
+    s.snare.inc = (202.0 * PHASE_PER_HZ).to_u32()
+    s.snare.tone.tune(1950.0, 0.8)
+    s.hits = s.hits | 2u32
+}
+
+fn Synth.hit_hat(mut s: Synth, v: f32, fall: f32) {
+    s.hat.amp = v * 0.5
+    s.hat.fall = fall
+    s.hat.tone.tune(6600.0, 1.2)
+    s.hits = s.hits | 4u32
+}
+
+fn Synth.hit_bass(mut s: Synth, midi: u32, v: f32, fall: f32) {
+    s.bass.inc = inc(midi)
+    s.bass.amp = v
+    s.bass.fall = fall
+    s.bass.env = 1.0
+    s.hits = s.hits | 8u32
+}
+
+@overflow(wrap)
+fn Synth.ring_bell(mut s: Synth, midi: u32, v: f32) {
+    let i = s.bell_next % 3u32
+    let n = inc(midi)
+    s.bells[i] = Fm { ph: 0u32, mod_ph: 0u32, inc: n, target: n, ratio: 3.507, amp: v, fall: 0.99992, index: 1.4, index_fall: 0.985, hold: 0u32 }
+    s.bell_next = i + 1
+    s.hits = s.hits | 16u32
+}
+
+fn Synth.chord(mut s: Synth, notes: [u8; 4], level: f32, open: f32) {
+    for i in 0..4u64 {
+        let n = inc(notes[i].to_u32())
+        let off = n / 300u32
+        s.pad_inc[i * 2] = n - off
+        s.pad_inc[i * 2 + 1] = n + off
+    }
+    s.pad_to = level
+    s.pad_open = open
+}
+
+const BASS_LINE: [u8; 8] = [38, 38, 41, 43, 41, 45, 43, 45]
+
+fn Synth.drum(mut s: Synth, row: u32, step: u32) {
+    if row == 0u32 { s.hit_kick(1.0, 48.0, 140.0, 0.99955) }
+    else if row == 1u32 { s.hit_snare(0.9, 0.9986) }
+    else if row == 2u32 { s.hit_hat(0.8, 0.9972) }
+    else { s.hit_bass(BASS_LINE[step & 7u32].to_u32(), 0.85, 0.99965) }
+}
+
+/// One step of the drum machine: an eighth note.
+@overflow(wrap)
+fn Synth.step_beat(mut s: Synth, pattern: u32) {
+    for r in 0..4u32 { if pattern >> (r * 8 + s.step) & 1u32 != 0u32 { s.drum(r, s.step) } }
+}
+
+/// One sixteenth of the song.
+@overflow(wrap)
+fn Synth.step_song(mut s: Synth) {
+    let bar = s.bar
+    let st = s.step
+    let ph = drip.song.phase(bar)
+    let k = drip.song.kick(bar, st)
+    let t = drip.song.taiko(bar, st)
+    if k > 0.0 { s.hit_kick(k, 46.25, 170.0, 0.99962) } else if t > 0.0 { s.hit_kick(t * 0.8, 61.7, 60.0, 0.99975) }
+    let sn = drip.song.snare(bar, st)
+    if sn > 0.0 { s.hit_snare(sn, 0.99905) }
+    let oh = drip.song.open_hat(bar, st)
+    let hh = drip.song.hat(bar, st)
+    if oh > 0.0 { s.hit_hat(oh, 0.99955) } else if hh > 0.0 { s.hit_hat(hh * 0.8, 0.9975) }
+    let b = drip.song.bass(bar, st)
+    if b != 0u32 {
+        let long = ph == 3u32 || bar == 20 || bar < 0
+        s.hit_bass(b, if bar < 0 { 0.3 } else { 0.85 }, if long { 0.99998 } else { 0.99985 })
+    }
+    let a = drip.song.arp(bar, st)
+    if a != 0u32 {
+        s.arp.inc = inc(a)
+        s.arp.amp = if st & 3u32 == 0u32 { 0.34 } else { 0.24 }
+        s.arp.fall = 0.99972
+        s.arp.env = 1.0
+    }
+    let g = drip.song.glow(bar, st)
+    if g != 0u32 { s.ring_bell(g, if bar < 0 { 0.16 + 0.04 * (bar + 3).to_f32() } else { 0.2 }) }
+    let h = drip.song.hook(bar, st)
+    if h != 0u32 {
+        let n = inc(h & 255u32)
+        let from = if h >> 16u32 != 0u32 { inc((h & 255u32) + 1) } else { n }
+        s.lead = Fm { ph: s.lead.ph, mod_ph: 0u32, inc: from, target: n, ratio: 1.0, amp: 0.5, fall: 0.99996, index: 2.2, index_fall: 0.994, hold: (h >> 8u32) & 255u32 }
+        s.hits = s.hits | 16u32
+    }
+    if s.lead.hold > 0u32 { s.lead.hold -= 1 } else { s.lead.fall = 0.9994 }
+    if st == 0u32 {
+        match drip.song.chord(bar) {
+            .Some(c) => s.chord(c, if ph == 7u32 { 0.12 } else if ph == 3u32 { 0.10 } else { 0.055 }, if ph == 3u32 || ph == 7u32 { 1.0 } else { 0.45 })
+            .None => { s.pad_to = 0.0 }
+        }
+        if ph == 5u32 {
+            s.pad_amp = 0.0
+            s.bass.fall = 0.997
+            s.lead.fall = 0.997
+        }
+        if bar == 20 {
+            s.hit_hat(1.0, 0.99994)
+            s.ring_bell(71u32, 0.5)
+            s.ring_bell(78u32, 0.4)
+        }
+    }
+}
+
+@overflow(wrap)
+fn Synth.enter(mut s: Synth, mode: u32) needs { drip.Hw } {
+    s.mode = mode
+    s.step = 0u32
+    s.bar = drip.song.FIRST_BAR + drip.link.get(drip.link.SKIP).to_i32()
+    s.left = 0.0
+    s.pad_to = 0.0
+    s.rise = 0.0
+    s.bass.fall = 0.997
+    s.lead.fall = 0.997
+    s.delay_len = if mode == drip.link.REQUIEM { 13846u32 } else { 12000u32 }
+    if mode == drip.link.VESSEL { s.chord([38, 45, 50, 53], 0.05, 0.2) }
+    if mode == drip.link.AIR { s.chord([35, 42, 47, 54], 0.03, 0.1) }
+}
+
+/// Once a block: notice what the picture asked for, move the clock, set the slow things.
+@overflow(wrap)
+fn Synth.control(mut s: Synth) needs { drip.Hw } {
+    let mode = drip.link.get(drip.link.MODE)
+    let starts = drip.link.get(drip.link.START)
+    if mode != s.mode || starts != s.starts {
+        s.starts = starts
+        s.enter(mode)
+    }
+    let tap = drip.link.get(drip.link.TAP)
+    if tap >> 16u32 != s.taps {
+        s.taps = tap >> 16u32
+        s.drum(tap & 3u32, s.step)
+    }
+    let note = drip.link.get(drip.link.NOTE)
+    if note >> 16u32 != s.notes {
+        s.notes = note >> 16u32
+        s.ring_bell(note & 127u32, 0.4)
+    }
+    s.volume += (drip.link.get(drip.link.VOLUME).to_f32() / 256.0 - s.volume) * 0.05
+
+    s.left -= 64.0
+    if s.left <= 0.0 && s.mode != drip.link.SILENT {
+        s.stepped = true
+        if s.mode == drip.link.BEAT {
+            s.step_beat(drip.link.get(drip.link.PATTERN))
+            s.left += RATE * 30.0 / std.f32.max(drip.link.get(drip.link.BPM).to_f32(), 40.0)
+        } else if s.mode == drip.link.REQUIEM {
+            if s.bar < drip.song.END_BAR { s.step_song() } else { s.pad_to = 0.0 }
+            s.left += drip.song.STEP_SAMPLES
+        } else {
+            // A slow heart under everything else: two soft beats, then rest.
+            let q = s.step & 7u32
+            if q == 0u32 { s.hit_kick(0.5, 44.0, 40.0, 0.9996) }
+            if q == 2u32 { s.hit_kick(0.32, 40.0, 30.0, 0.9996) }
+            s.left += 5200.0
+        }
+    }
+    let color = drip.link.get(drip.link.COLOR).to_f32() / 256.0
+    s.bass.env *= 0.965
+    s.arp.env *= 0.95
+    let open = if s.mode == drip.link.BEAT { 0.4 + color * 1.3 } else { 1.0 }
+    s.bass.f.tune((150.0 + 3000.0 * s.bass.env * s.bass.env) * open, 0.5)
+    s.arp.f.tune(500.0 + 3800.0 * s.arp.env, 0.55)
+    let pad = if s.mode == drip.link.VESSEL { 160.0 + 1500.0 * color * color } else { 250.0 + 1700.0 * s.pad_open }
+    s.pad_f.tune(pad, 0.8)
+    s.duck += (1.0 - s.duck) * 0.018
+    if s.mode == drip.link.REQUIEM && s.bar == 19 { s.rise += 0.00087 } else { s.rise *= 0.9 }
+    if s.rise > 0.001 { s.rise_f.tune(300.0 + 6500.0 * s.rise * s.rise, 0.35) }
+}
+
+const VERB_AT: [u32; 4] = [0, 1103, 2430, 3989]
+const VERB_LEN: [u32; 4] = [1103, 1327, 1559, 1801]
+
+/// Makes one block. `delay` holds 16384 floats, `verb` 8192.
+@export("drip_audio_block")
+@overflow(wrap)
+pub fn drip_audio_block(mut s: Synth, mut delay: [f32], mut verb: [f32], mut out: [i16]) needs { drip.Hw } {
+    if delay.len() != 16384 || verb.len() != 8192 || out.len() != 64 { return }
+    s.hits = 0u32
+    s.control()
+    s.seed = random(s.seed)
+
+    let mix: [f32; 64] = [0.0; 64]
+    let hard: [f32; 64] = [0.0; 64]
+    let echo: [f32; 64] = [0.0; 64]
+    let room: [f32; 64] = [0.0; 64]
+    let song = s.mode == drip.link.REQUIEM
+    s.kick.add(mut hard, mut room, s.seed, if song { 0.10 } else { 0.03 })
+    s.snare.add(mut hard, mut room, random(s.seed ^ 77u32), false, if song { 0.35 } else { 0.12 })
+    s.hat.add(mut mix, mut room, random(s.seed ^ 991u32), true, 0.12)
+    s.bass.add(mut mix, mut echo, 0.35, 0.0)
+    s.arp.add(mut mix, mut echo, 0.0, 0.45)
+    s.lead.add(mut mix, mut echo, 0.55, 0.4)
+    for i in 0..3u64 { s.bells[i].add(mut mix, mut echo, 0.55, 0.6) }
+    s.pad(mut mix, mut room)
+    if s.rise > 0.001 {
+        let r = s.seed
+        let f = s.rise_f
+        let g = s.rise * s.rise * 0.7
+        for i in 0..N {
+            r = random(r)
+            let (_, band) = f.run(r.to_i32().to_f32() * HALF)
+            mix[i] += band * g
+            room[i] += band * g * 0.4
+        }
+        s.rise_f = f
+    }
+
+    let peak: f32 = 0.0
+    let duck = s.duck
+    let volume = s.volume
+    let lp = s.delay_lp
+    let at = s.delay_at
+    let hx = s.hp_x
+    let hy = s.hp_y
+    let v0 = s.verb_at[0]
+    let v1 = s.verb_at[1]
+    let v2 = s.verb_at[2]
+    let v3 = s.verb_at[3]
+    let l0 = s.verb_lp[0]
+    let l1 = s.verb_lp[1]
+    let l2 = s.verb_lp[2]
+    let l3 = s.verb_lp[3]
+    for i in 0..N {
+        let back = delay[(at - s.delay_len) & 16383u32]
+        lp += (back - lp) * 0.35
+        delay[at & 16383u32] = echo[i] + lp * 0.5
+        at += 1
+
+        let send = room[i] + back * 0.25 + echo[i] * 0.15
+        l0 += (verb[v0] - l0) * 0.45
+        l1 += (verb[1103 + v1] - l1) * 0.45
+        l2 += (verb[2430 + v2] - l2) * 0.45
+        l3 += (verb[3989 + v3] - l3) * 0.45
+        let p = l0 + l1
+        let q = l0 - l1
+        let u = l2 + l3
+        let w = l2 - l3
+        verb[v0] = send + (p + u) * 0.45
+        verb[1103 + v1] = send + (q + w) * 0.45
+        verb[2430 + v2] = send + (p - u) * 0.45
+        verb[3989 + v3] = send + (q - w) * 0.45
+        v0 = if v0 + 1 >= 1103u32 { 0u32 } else { v0 + 1 }
+        v1 = if v1 + 1 >= 1327u32 { 0u32 } else { v1 + 1 }
+        v2 = if v2 + 1 >= 1559u32 { 0u32 } else { v2 + 1 }
+        v3 = if v3 + 1 >= 1801u32 { 0u32 } else { v3 + 1 }
+
+        let wet = (mix[i] + back * 0.45 + (p + w) * 0.4) * duck + hard[i] * 0.9
+        let m = std.f32.clamp(wet * 0.8, -1.5, 1.5)
+        let soft = m - m * m * m * 0.1481481
+        hy = 0.9941 * (hy + soft - hx)
+        hx = soft
+        let y = hy * volume
+        out[i] = (std.f32.clamp(y, -1.0, 1.0) * 32000.0).to_i16()
+        peak = std.f32.max(peak, hy.abs())
+    }
+    s.delay_lp = lp
+    s.delay_at = at
+    s.hp_x = hx
+    s.hp_y = hy
+    s.verb_at = [v0, v1, v2, v3]
+    s.verb_lp = [l0, l1, l2, l3]
+
+    // A step began in this block: that is what the picture should show. Then on to the next.
+    if s.stepped {
+        s.now_step = s.step
+        s.now_bar = s.bar
+        s.stepped = false
+        s.step += 1
+        if s.step >= (if song { 16u32 } else { 8u32 }) {
+            s.step = 0u32
+            s.bar += 1
+        }
+    }
+    let loud = level(s.kick.amp) | (level(s.snare.amp) << 8u32) | (level(s.bass.amp) << 16u32) | (level(peak) << 24u32)
+    drip.link.publish(s.block, s.now_step | (((s.now_bar + 3).to_u32() & 255u32) << 8u32) | (s.hits << 16u32), loud)
+    s.block += 1
+}
+
+fn level(x: f32) -> u32 { (std.f32.clamp(x, 0.0, 1.0) * 255.0).to_u32() }

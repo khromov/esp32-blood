@@ -1,0 +1,204 @@
+/// Tilt: a pool of blood in the board. Blobs fall where gravity points and cling to each other; their summed field,
+/// computed on a grid of 4 x 4 pixels, becomes one glossy surface, printed in five inks.
+namespace drip.vessel
+
+const COUNT: u64 = 24
+const T: i32 = 146          // the field's value at the surface
+const FLOOR: f32 = 400.0
+
+@repr(C) @derive(Copy)
+pub struct Blob { pub x: f32, pub y: f32, vx: f32, vy: f32, r: f32 }
+
+@repr(C)
+pub struct Vessel {
+    pub blobs: [Blob; 24]
+    gx: f32
+    gy: f32
+    since: f32      // seconds since the last splash was heard
+    bells: u32
+    pub speed: f32
+}
+
+@overflow(wrap)
+pub fn Vessel.start(mut v: Vessel) {
+    for i in 0..COUNT {
+        let k = i.to_u32()
+        v.blobs[i] = Blob { x: 60.0 + ((k * 83) % 250).to_f32(), y: 90.0 + ((k * 47) % 200).to_f32(), vx: 0.0, vy: 0.0, r: 15.0 + ((k * 29) % 12).to_f32() }
+    }
+    v.gy = 1.0
+}
+
+const SCALE: [u8; 8] = [62, 63, 65, 67, 69, 70, 72, 74]
+
+@overflow(wrap)
+pub fn Vessel.update(mut v: Vessel, f: drip.Finger, ax: f32, ay: f32, dt: f32) needs { drip.Hw } {
+    v.gx += (ax - v.gx) * std.f32.min(dt * 14.0, 1.0)
+    v.gy += (ay - v.gy) * std.f32.min(dt * 14.0, 1.0)
+    v.since += dt
+    let h = dt * 0.5
+    let hard: f32 = 0.0
+    let where_x: f32 = 0.0
+    for _ in 0..2u32 {
+        for i in 0..COUNT {
+            let a = v.blobs[i]
+            let fx = v.gx * 1500.0
+            let fy = v.gy * 1500.0
+            for j in 0..COUNT {
+                if j != i {
+                    let b = v.blobs[j]
+                    let dx = a.x - b.x
+                    let dy = a.y - b.y
+                    let want = (a.r + b.r) * 0.95
+                    let d2 = dx * dx + dy * dy + 0.01
+                    if d2 < want * want * 2.2 {
+                        let d = d2.sqrt()
+                        // Push apart when too close, pull together when just out of touch, and share speed.
+                        let k = if d < want { (want - d) * 95.0 } else { (want - d) * 9.0 }
+                        fx += dx / d * k + (b.vx - a.vx) * 2.2
+                        fy += dy / d * k + (b.vy - a.vy) * 2.2
+                    }
+                }
+            }
+            if f.down && f.y < 404 {
+                let dx = f.x.to_f32() - a.x
+                let dy = f.y.to_f32() - a.y
+                let d = (dx * dx + dy * dy).sqrt() + 1.0
+                if d < 190.0 {
+                    fx += dx / d * 4200.0
+                    fy += dy / d * 4200.0
+                }
+            }
+            a.vx = std.f32.clamp((a.vx + fx * h) * (1.0 - h * 0.9), -1400.0, 1400.0)
+            a.vy = std.f32.clamp((a.vy + fy * h) * (1.0 - h * 0.9), -1400.0, 1400.0)
+            a.x += a.vx * h
+            a.y += a.vy * h
+            let m = a.r * 0.9
+            let push: f32 = 0.0
+            if a.x < m { push = -a.vx
+                a.x = m
+                a.vx *= -0.35 }
+            if a.x > 368.0 - m { push = a.vx
+                a.x = 368.0 - m
+                a.vx *= -0.35 }
+            if a.y < m { push = std.f32.max(push, -a.vy)
+                a.y = m
+                a.vy *= -0.35 }
+            if a.y > FLOOR - m { push = std.f32.max(push, a.vy)
+                a.y = FLOOR - m
+                a.vy *= -0.35 }
+            if push > hard {
+                hard = push
+                where_x = a.x
+            }
+            v.blobs[i] = a
+        }
+    }
+    let sum: f32 = 0.0
+    for b in v.blobs { sum += b.vx.abs() + b.vy.abs() }
+    v.speed += (sum / 24.0 - v.speed) * 0.1
+    drip.link.put(drip.link.COLOR, std.f32.clamp(v.speed * 0.6, 10.0, 256.0).to_u32())
+    if hard > 330.0 && v.since > 0.11 {
+        v.since = 0.0
+        v.bells += 1
+        let n = SCALE[std.num.clamp((where_x / 46.0).to_i32(), 0, 7).to_u32()].to_u32()
+        drip.link.put(drip.link.NOTE, (v.bells << 16u32) | n)
+    }
+}
+
+const COLS: i32 = 96
+const INKS: [u8; 6] = [40, 64, 80, 92, 108, 127]
+
+/// One strip of the surface. The grid is 7 rows for the strip's 4 cells: one above and two below, for slopes.
+@overflow(wrap)
+pub fn Vessel.draw(v: Vessel, mut ink: [u8], top: i32) {
+    if top >= 416 { return }
+    let field: [i32; 672] = [0; 672]
+    let any = false
+    for b in v.blobs {
+        let reach = (b.r * 2.05).to_i32()
+        let bx = b.x.to_i32()
+        let by = b.y.to_i32()
+        if by + reach >= top - 4 && by - reach <= top + 20 {
+            any = true
+            let r2 = reach * reach
+            let inv = 1048576 / r2
+            let c0 = drip.gfx.imax((bx - reach) >> 2i32, -1)
+            let c1 = drip.gfx.imin((bx + reach + 3) >> 2i32, 94)
+            let row: i32 = 0
+            while row < 7 {
+                let dy = top - 4 + row * 4 - by
+                let c = c0
+                while c <= c1 {
+                    let dx = c * 4 - bx
+                    let d = r2 - dx * dx - dy * dy
+                    if d > 0 {
+                        let q = (d * inv) >> 12i32
+                        let at = (row * COLS + c + 1).to_u32()
+                        field[at] = field[at] + ((q * q) >> 8i32)
+                    }
+                    c += 1
+                }
+                row += 1
+            }
+        }
+    }
+    if !any { return }
+    // Deep blood is flat: without this the packed middle of the pool would be all slopes and glare.
+    for x in mut field { if x > 0 { x = x * 480 / (x + 250) } }
+
+    let cr: i32 = 0
+    while cr < 4 {
+        let c: i32 = 0
+        while c < 92 {
+            let at = ((cr + 1) * COLS + c + 1).to_u32()
+            let a = field[at]
+            let b = field[at + 1]
+            let d = field[at + 96]
+            let e = field[at + 97]
+            if a > T || b > T || d > T || e > T {
+                let ta = tone(field, at)
+                let tb = tone(field, at + 1)
+                let td = tone(field, at + 96)
+                let te = tone(field, at + 97)
+                let r: i32 = 0
+                while r < 4 {
+                    let y = cr * 4 + r
+                    let f = a * 4 + (d - a) * r
+                    let fs = ((b * 4 + (e - b) * r) - f) >> 2i32
+                    let t = ta * 4 + (td - ta) * r
+                    let ts = ((tb * 4 + (te - tb) * r) - t) >> 2i32
+                    let p = (y * 368 + c * 4).to_u32()
+                    let x: u32 = 0
+                    while x < 4u32 {
+                        if f > T * 4 {
+                            let edge = f - T * 4
+                            let lit = (t >> 2i32) - drip.gfx.imax(70 - edge, 0)
+                            let k = (lit + drip.gfx.bayer(c * 4 + x.to_i32(), y).to_i32()) >> 6i32
+                            ink[p + x] = INKS[drip.gfx.imax(drip.gfx.imin(k, 5), 0).to_u32()]
+                        }
+                        f += fs
+                        t += ts
+                        x += 1
+                    }
+                    r += 1
+                }
+            }
+            c += 1
+        }
+        cr += 1
+    }
+}
+
+/// How lit the surface is at a grid point, 64 to an ink: light from the upper left, and a tight highlight.
+@inline(always)
+@overflow(wrap)
+fn tone(field: [i32], at: u32) -> i32 {
+    let gx = field[at + 1] - field[at - 1]
+    let gy = field[at + 96] - field[at - 96]
+    let f = field[at]
+    let base = 118 + ((gx + gy) >> 1i32) + (drip.gfx.imin(f, 500) >> 4i32)
+    let sx = gx - 62
+    let sy = gy - 66
+    let gloss = 230 - ((sx * sx + sy * sy) >> 3i32)
+    base + drip.gfx.imax(gloss, 0)
+}

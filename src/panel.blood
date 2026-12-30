@@ -1,0 +1,215 @@
+/// The AMOLED panel (CO5300, or SH8601 on the first board revision): power-on, the strip queue and the scan clock.
+///
+/// The picture lives in the panel's own memory. We send it as strips of 16 full rows; a DMA interrupt starts the next
+/// strip as soon as one is out. The panel's TE pin says when it starts reading that memory, so a strip can be written
+/// just after the scan has passed it and is never seen half-drawn.
+namespace drip.panel
+
+pub const W: u32 = 368
+pub const H: u32 = 448
+pub const ROWS: u32 = 16
+pub const STRIPS: u32 = 28
+pub const BUFFERS: u32 = 4
+
+// Words shared with the interrupts, by index in the shared page.
+const Q_HEAD: u32 = 0
+const Q_COUNT: u32 = 1
+const FLYING: u32 = 2
+const X_OFF: u32 = 3
+const CHAN: u32 = 4
+const NEXT_Y: u32 = 5
+const SENT_AT: u32 = 6
+const STALLS: u32 = 7
+const TE_COUNT: u32 = 8
+const TE_RISE: u32 = 9
+const TE_PERIOD: u32 = 10
+const TE_BLANK: u32 = 11
+const JOBS: u32 = 16 // two words each: buffer address, first row
+const DESC: u32 = 32
+
+@inline(always)
+@overflow(wrap)
+fn get(i: u32) -> u32 needs { drip.Hw } { drip.Hw.reg_read(drip.Hw.shared() + i * 4) }
+
+@inline(always)
+@overflow(wrap)
+fn put(i: u32, v: u32) needs { drip.Hw } { drip.Hw.reg_write(drip.Hw.shared() + i * 4, v) }
+
+/// Two big-endian 16-bit numbers, as the panel wants a window.
+@overflow(wrap)
+fn span(from: u32, to: u32) -> u32 {
+    (from >> 8u32) | ((from & 255u32) << 8u32) | ((to >> 8u32) << 16u32) | ((to & 255u32) << 24u32)
+}
+
+/// Opens the window from row `y` to the bottom, so strips that follow need no window of their own.
+/// Windows always start at column 0: this panel misdraws the first column of any other.
+@overflow(wrap)
+fn window(y: u32) needs { drip.Hw } {
+    let x = get(X_OFF)
+    drip.spi.command(0x2au32, span(x, x + W - 1), 4u32)
+    drip.spi.command(0x2bu32, span(y, H - 1), 4u32)
+    drip.spi.command(0x2cu32, 0u32, 0u32)
+}
+
+/// Starts the next queued strip if the bus is free. The lock is held.
+@overflow(wrap)
+fn kick() needs { drip.Hw } {
+    if get(FLYING) != 0u32 { return }
+    let n = get(Q_COUNT)
+    if n == 0u32 { return }
+    let head = get(Q_HEAD)
+    let buffer = get(JOBS + head * 2)
+    let y = get(JOBS + head * 2 + 1)
+    put(Q_HEAD, (head + 1) & (BUFFERS - 1))
+    put(Q_COUNT, n - 1)
+    if y != get(NEXT_Y) { window(y) }
+    put(NEXT_Y, if y + ROWS >= H { 0xffffu32 } else { y + ROWS })
+    put(FLYING, 1u32)
+    put(SENT_AT, drip.Hw.micros())
+    drip.spi.pixels(get(CHAN), drip.Hw.shared() + DESC * 4, buffer, W * ROWS * 2)
+}
+
+/// Queues strip buffer `index` for rows `y..y+16`. The caller owns a free buffer, so there is always room.
+@export("drip_panel_send")
+@overflow(wrap)
+pub fn drip_panel_send(index: u32, y: u32) needs { drip.Hw } {
+    let buffer = drip.Hw.strip_addr(index)
+    drip.Hw.lock()
+    let n = get(Q_COUNT)
+    let slot = (get(Q_HEAD) + n) & (BUFFERS - 1)
+    put(JOBS + slot * 2, buffer)
+    put(JOBS + slot * 2 + 1, y)
+    put(Q_COUNT, n + 1)
+    kick()
+    drip.Hw.unlock()
+}
+
+/// The DMA interrupt. True when a buffer came free.
+@export("drip_panel_dma_isr")
+pub fn drip_panel_dma_isr() -> bool needs { drip.Hw } {
+    if !drip.spi.sent(get(CHAN)) { return false }
+    drip.Hw.lock()
+    let was = get(FLYING)
+    if was != 0u32 {
+        drip.spi.finish()
+        put(FLYING, 0u32)
+        kick()
+    }
+    drip.Hw.unlock()
+    was != 0u32
+}
+
+/// Frees a strip whose DMA never reported its end (Wi-Fi can starve it). A strip takes 0.3 ms; 3 ms means trouble.
+/// True when a buffer came free. The strip may have gone out damaged: draw it again.
+@export("drip_panel_rescue")
+@overflow(wrap)
+pub fn drip_panel_rescue() -> bool needs { drip.Hw } {
+    drip.Hw.lock()
+    let stuck = get(FLYING) != 0u32 && drip.Hw.micros() - get(SENT_AT) > 3000u32 && !drip.spi.busy()
+    if stuck {
+        drip.spi.abort(get(CHAN))
+        put(STALLS, get(STALLS) + 1)
+        put(NEXT_Y, 0xffffu32)
+        put(FLYING, 0u32)
+        kick()
+    }
+    drip.Hw.unlock()
+    stuck
+}
+
+/// The TE interrupt, on both edges. High: the pause between two passes began. Low: the panel starts reading row 0.
+/// True on the rising edge.
+@export("drip_panel_te_isr")
+@overflow(wrap)
+pub fn drip_panel_te_isr(now: u32, high: bool) -> bool needs { drip.Hw } {
+    let since = now - get(TE_RISE)
+    if high {
+        if since < 5000u32 { return false }
+        if since < 25000u32 { put(TE_PERIOD, since) }
+        put(TE_RISE, now)
+        put(TE_COUNT, get(TE_COUNT) + 1)
+        return true
+    }
+    if since < 2000u32 { put(TE_BLANK, since) }
+    false
+}
+
+/// The latest scan: its number, when it starts reading row 0, and the refresh period, in microseconds.
+@repr(C) @derive(Copy)
+pub struct Scan {
+    pub count: u32
+    pub start: u32
+    pub period: u32
+}
+
+@export("drip_panel_scan")
+@overflow(wrap)
+pub fn drip_panel_scan(mut out: Scan) needs { drip.Hw } {
+    drip.Hw.lock()
+    out.count = get(TE_COUNT)
+    out.start = get(TE_RISE) + get(TE_BLANK)
+    out.period = get(TE_PERIOD)
+    drip.Hw.unlock()
+}
+
+/// When the scan that starts at `start` has read the last row of the strip at `y`.
+@export("drip_panel_passed")
+@overflow(wrap)
+pub fn drip_panel_passed(start: u32, period: u32, y: u32) -> u32 {
+    start + (y + ROWS) * (period - 600) / H + 40
+}
+
+@export("drip_panel_stalls")
+pub fn drip_panel_stalls() -> u32 needs { drip.Hw } { get(STALLS) }
+
+@export("drip_panel_brightness")
+pub fn drip_panel_brightness(level: u32) needs { drip.Hw } {
+    drip.Hw.lock()
+    let idle = get(FLYING) == 0u32
+    if idle { drip.spi.command(0x51u32, level & 255u32, 1u32) }
+    put(NEXT_Y, 0xffffu32)
+    drip.Hw.unlock()
+}
+
+/// Power-on. The board code has released the panel's reset already. `x_off` is 16 on the CO5300, 0 on the SH8601.
+@export("drip_panel_init")
+@overflow(wrap)
+pub fn drip_panel_init(x_off: u32, clock: u32) needs { drip.Hw } {
+    let i: u32 = 0
+    while i < 64u32 { put(i, 0u32)
+        i += 1 }
+    let chan = drip.spi.channel(drip.Hw.dma_claim())
+    put(X_OFF, x_off)
+    put(CHAN, chan)
+    put(NEXT_Y, 0xffffu32)
+    put(TE_PERIOD, 16900u32)
+    put(TE_BLANK, 600u32)
+    drip.spi.init(chan)
+
+    drip.spi.command(0x01u32, 0u32, 0u32) // software reset
+    drip.Hw.delay_ms(80u32)
+    drip.spi.command(0x11u32, 0u32, 0u32) // sleep out
+    drip.Hw.delay_ms(120u32)
+    drip.spi.command(0xfeu32, 0x00u32, 1u32)
+    drip.spi.command(0xc4u32, 0x80u32, 1u32) // QSPI writes
+    drip.spi.command(0x3au32, 0x55u32, 1u32) // RGB565
+    drip.spi.command(0x53u32, 0x20u32, 1u32) // brightness comes from 0x51
+    drip.spi.command(0x63u32, 0xffu32, 1u32)
+    drip.spi.command(0x36u32, 0x00u32, 1u32) // no rotation
+    drip.spi.command(0x20u32, 0u32, 0u32)    // no inversion
+
+    // Black before the panel lights up. The strip buffers start zeroed.
+    drip.spi.set_clock(if clock >= 80u32 { drip.spi.FAST } else { drip.spi.SLOW })
+    let y: u32 = 0
+    window(0u32)
+    while y < H {
+        drip.spi.pixels(chan, drip.Hw.shared() + DESC * 4, drip.Hw.strip_addr(0u32), W * ROWS * 2)
+        drip.spi.finish()
+        y += ROWS
+    }
+    let _ = drip.spi.sent(chan)
+    drip.spi.command(0x29u32, 0u32, 0u32)    // display on
+    drip.spi.command(0x51u32, 0xd0u32, 1u32) // brightness
+    drip.spi.command(0x58u32, 0x00u32, 1u32) // no contrast enhancement
+    drip.spi.command(0x35u32, 0x00u32, 1u32) // TE pin on, vertical blank only
+}

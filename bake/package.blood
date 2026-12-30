@@ -1,0 +1,6 @@
+/// Bakes ray-traced shots for drip: for every pixel, where its last ray went and what it carried.
+Package {
+    name: "bake"
+    version: "0.1.0"
+    entry: "bake.main"
+}

@@ -1,0 +1,18 @@
+/// One primitive over a full-width strip, for the console's "bench".
+namespace drip.bench
+
+@export("drip_bench")
+@overflow(wrap)
+pub fn drip_bench(app: drip.App, which: u32, top: i32, mut ink: [u8], art: [u8]) {
+    let tables: [u32] = app.screens
+    if ink.len() != 5888 { return }
+    let g = drip.gfx.RED
+    if which == 0u32 { drip.gfx.clear(mut ink, 0u32) }
+    if which == 1u32 { drip.gfx.wash(mut ink, top, tables, g, 40) }
+    if which == 2u32 { drip.gfx.ring(mut ink, top, tables, 57, 106, 330, 90, 36, g) }
+    if which == 3u32 { drip.gfx.torn(mut ink, top, 0, 0, 368, 448, art, g, 3u32) }
+    if which == 4u32 { drip.gfx.screen(mut ink, top, 0, top, 368, 16, g, 10, 50) }
+    if which == 5u32 { drip.gfx.text(mut ink, top, 4, top, art, drip.art.BODY, b"no garbage collector. no GPU. at all..", drip.gfx.TEXT, 0) }
+    if which == 6u32 { drip.gfx.print(mut ink, top, 66, top - top % 88, art, drip.art.WORD, 236, 88, g) }
+    if which == 7u32 { for i in 0..7u32 { drip.gfx.sprite(mut ink, top, i.to_i32() * 52, top - top % 52, art, drip.art.DRUMS + 4 * 2704, 52) } }
+}

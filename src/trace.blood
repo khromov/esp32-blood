@@ -1,0 +1,349 @@
+/// A ray tracer that runs on the board, every frame: glossy balls over a chequered mirror, camera in motion.
+///
+/// It traces 184 x 224 rays and doubles them smoothly. Where a ball covers a row is solved once for the row, so no ray
+/// is ever tested against a ball it misses. Each ray that lands on a ball sends a reflected one at the other balls,
+/// then at the floor or the lamps above. The floor's mirror image is traced too, as balls below the ground.
+namespace drip.trace
+
+const N: u64 = 4
+const COLS: i32 = 184
+const LENS: f32 = 205.0
+
+@repr(C) @derive(Copy)
+pub struct Ball { x: f32, y: f32, z: f32, r: f32, r2: f32, ir: f32 }
+
+fn ball_at(x: f32, y: f32, z: f32, r: f32) -> Ball { Ball { x, y, z, r, r2: r * r, ir: 1.0 / r } }
+
+@repr(C)
+pub struct Scene {
+    balls: [Ball; 4]    // farthest first
+    ex: f32
+    ey: f32
+    ez: f32
+    fx: f32             // forward and up; right is (rx, 0, rz)
+    fy: f32
+    fz: f32
+    ux: f32
+    uy: f32
+    uz: f32
+    rx: f32
+    rz: f32
+    lamp: f32
+    glow: f32
+    turn: f32
+    time: f32
+    field: i32          // which rows this frame traces: even or odd
+}
+
+/// 1 / sqrt(x) within 0.1%: a good guess from the float's own bits, then one step of Newton.
+@inline(always)
+@overflow(wrap)
+fn rsqrt(x: f32) -> f32 {
+    let g = std.f32.from_bits(0x5f37_59dfu32 - (std.f32.to_bits(x) >> 1u32))
+    g * (1.5 - 0.5 * x * g * g)
+}
+
+@inline(always)
+fn root(x: f32) -> f32 { if x <= 0.0 { 0.0 } else { x * rsqrt(x) } }
+
+/// One over x: twice as fast as a division here.
+@inline(always)
+fn over(x: f32) -> f32 {
+    if x > 0.0 {
+        let q = rsqrt(x)
+        q * q
+    } else {
+        let q = rsqrt(0.0 - x)
+        -(q * q)
+    }
+}
+
+/// `beat` is the kick, 1 falling to 0; `lean` the board's tilt.
+pub fn Scene.move_on(mut s: Scene, dt: f32, beat: f32, snare: f32, lean: f32) {
+    s.time += dt
+    s.field = 1 - s.field
+    s.turn += dt * (0.55 + beat * 0.9)
+    let t = s.time
+    let c = std.f32.cos(s.turn + lean * 0.9)
+    let n = std.f32.sin(s.turn + lean * 0.9)
+    let away = 7.5 - beat * 0.35
+    s.ex = n * away
+    s.ey = 1.75 + 0.5 * std.f32.sin(t * 0.7)
+    s.ez = -c * away
+    // Look at a point a little above the floor.
+    let dy = 1.05 - s.ey
+    let k = 1.0 / (away * away + dy * dy).sqrt()
+    s.fx = -s.ex * k
+    s.fy = dy * k
+    s.fz = -s.ez * k
+    s.rx = c
+    s.rz = n
+    s.ux = -n * -s.fy
+    s.uy = away * k
+    s.uz = c * -s.fy
+    s.lamp = 70.0 + beat * 57.0
+    s.glow = snare
+    s.balls[0] = ball_at(0.0, 1.12 + beat * 0.12, 0.0, 1.12)
+    for i in 1..N {
+        let a = i.to_f32() * 2.0944 + t * 0.9
+        let far = 2.15 + 0.25 * std.f32.sin(t * 1.3 + i.to_f32())
+        let r = 0.46 + 0.10 * i.to_f32()
+        let hop = std.f32.sin(t * 5.4414 + i.to_f32() * 1.5708).abs()
+        s.balls[i] = ball_at(std.f32.cos(a) * far, r + hop * 0.75, std.f32.sin(a) * far, r)
+    }
+    // Farthest first, so nearer balls are drawn over them.
+    for i in 1..N {
+        let j = i
+        while j > 0 && s.depth(j) > s.depth(j - 1) {
+            let b = s.balls[j]
+            s.balls[j] = s.balls[j - 1]
+            s.balls[j - 1] = b
+            j -= 1
+        }
+    }
+}
+
+fn Scene.depth(s: Scene, i: u64) -> f32 { (s.balls[i].x - s.ex) * s.fx + (s.balls[i].y - s.ey) * s.fy + (s.balls[i].z - s.ez) * s.fz }
+
+/// One strip. Every frame traces every other row, even and odd in turn, and fills in between: at 59 frames a second
+/// the eye adds the two halves up. Five rows of rays make sixteen rows of pixels.
+@overflow(wrap)
+pub fn Scene.draw(s: Scene, mut ink: [u8], top: i32) {
+    if ink.len() != 5888 { return }
+    let rays: [u8; 1104] = [0; 1104]
+    let odd = s.field & 1
+    let r: i32 = 0
+    let seen: i32 = 0
+    while r < 5 {
+        let a = (r * COLS).to_u64()
+        if s.row(mut rays[a..a + 184], (top >> 1i32) + r * 2 - odd) { seen = seen | (1 << r) }
+        r += 1
+    }
+    let y: i32 = 0
+    while y < 16 {
+        // On odd frames the last line would need a sixth row for a quarter step: it takes the fifth as it is.
+        let q = drip.gfx.imin(y + odd * 2, 16)
+        let a = ((q >> 2i32) * COLS).to_u64()
+        let to = (y * 368).to_u64()
+        if (seen >> (q >> 2i32)) & 3 != 0 { spread(rays[a..a + 184], rays[a + 184..a + 368], mut ink[to..to + 368], (q & 3).to_u32()) }
+        y += 1
+    }
+}
+
+/// A row of pixels, `part` quarters of the way from ray row `a` to `b`, doubled across with the average in between.
+/// Works on four pixels at a time: two to a half-word lane.
+@overflow(wrap)
+fn spread(a: [u8], b: [u8], mut to: [u8], part: u32) {
+    let p: [u8] = a[0..184]
+    let q: [u8] = b[0..184]
+    let last: u32 = 0
+    let i: u32 = 0
+    while i < 184u32 {
+        let u = p[i].to_u32() | (p[i + 1].to_u32() << 8u32) | (p[i + 2].to_u32() << 16u32) | (p[i + 3].to_u32() << 24u32)
+        let v = if part == 0u32 { u } else {
+            let w = q[i].to_u32() | (q[i + 1].to_u32() << 8u32) | (q[i + 2].to_u32() << 16u32) | (q[i + 3].to_u32() << 24u32)
+            let even = (((u & 0xff_00ffu32) * (4 - part) + (w & 0xff_00ffu32) * part) >> 2u32) & 0xff_00ffu32
+            let high = ((((u >> 8u32) & 0xff_00ffu32) * (4 - part) + ((w >> 8u32) & 0xff_00ffu32) * part) << 6u32) & 0xff00_ff00u32
+            even | high
+        }
+        // Inks stay under 128, so four can be added at once without spilling over.
+        let left = (v << 8u32) | (if i == 0u32 { v & 255u32 } else { last })
+        let mid = ((v + left) >> 1u32) & 0x7f7f_7f7fu32
+        last = v >> 24u32
+        let o = (i * 2).to_u64()
+        pairs(mut to[o..o + 8], mid, v)
+        i += 4
+    }
+}
+
+/// Weaves two words: a0 b0 a1 b1 a2 b2 a3 b3.
+@inline(always)
+@overflow(wrap)
+fn pairs(mut to: [u8], a: u32, b: u32)
+    requires to.len() == 8
+{
+    to[0] = a.to_u8()
+    to[1] = b.to_u8()
+    to[2] = (a >> 8u32).to_u8()
+    to[3] = (b >> 8u32).to_u8()
+    to[4] = (a >> 16u32).to_u8()
+    to[5] = (b >> 16u32).to_u8()
+    to[6] = (a >> 24u32).to_u8()
+    to[7] = (b >> 24u32).to_u8()
+}
+
+/// Traces one row. False when there is nothing in it but the dark.
+@overflow(wrap)
+fn Scene.row(s: Scene, mut to: [u8], y: i32) -> bool {
+    let sy = 100.0 - y.to_f32()
+    // The ray through column x is (dx, dy, dz) + right * (x - 92).
+    let dx = s.fx * LENS + s.ux * sy
+    let dy = s.fy * LENS + s.uy * sy
+    let dz = s.fz * LENS + s.uz * sy
+    let any = false
+    if dy < -1.0 {
+        any = true
+        s.ground(mut to, dx, dy, dz)
+        // The floor is a mirror: the same balls, upside down below it, seen as clearly as the angle allows.
+        let slope = -dy * rsqrt(dx * dx + dy * dy + dz * dz)
+        let clear = 0.24 + 0.62 * (1.0 - slope) * (1.0 - slope)
+        for b in s.balls { let _ = s.ball(mut to, Ball { y: -b.y, ..b }, dx, dy, dz, clear) }
+    }
+    for b in s.balls { if s.ball(mut to, b, dx, dy, dz, 1.0) { any = true } }
+    any
+}
+
+/// The floor: squares of wine and black, fading with distance.
+@overflow(wrap)
+fn Scene.ground(s: Scene, mut to: [u8], dx: f32, dy: f32, dz: f32) {
+    let t = s.ey * over(-dy)
+    let far = t * LENS
+    if far > 40.0 { return }
+    let shade = (50.0 / (1.0 + far * far * 0.012)).to_u32()
+    let x = ((s.ex + t * (dx - s.rx * 92.0)) * 65536.0).to_i32()
+    let z = ((s.ez + t * (dz - s.rz * 92.0)) * 65536.0).to_i32()
+    let sx = (t * s.rx * 65536.0).to_i32()
+    let sz = (t * s.rz * 65536.0).to_i32()
+    let dark = (shade / 6).to_u8()
+    let light = shade.to_u8()
+    for p in mut to {
+        p = if (x ^ z) & 0x1_0000 == 0 { dark } else { light }
+        x += sx
+        z += sz
+    }
+}
+
+/// One ball's part of a row. False when the row misses it.
+@overflow(wrap)
+fn Scene.ball(s: Scene, mut to: [u8], b: Ball, dx: f32, dy: f32, dz: f32, clear: f32) -> bool {
+    // |e + t d - c| = r, with d = d0 + right * x: the discriminant is a parabola in x, and its roots are the ball's edges.
+    let ox = s.ex - b.x
+    let oy = s.ey - b.y
+    let oz = s.ez - b.z
+    let c0 = ox * ox + oy * oy + oz * oz - b.r2
+    let b0 = dx * ox + dy * oy + dz * oz
+    let b1 = s.rx * ox + s.rz * oz
+    let a0 = dx * dx + dy * dy + dz * dz
+    let qa = b1 * b1 - c0
+    let qb = b0 * b1
+    let qc = b0 * b0 - c0 * a0
+    let q = qb * qb - qa * qc
+    if q <= 0.0 || qa >= 0.0 || b0 > 0.0 { return false }
+    let w = root(q)
+    let inv = 1.0 / qa
+    let x0 = drip.gfx.imax(((-qb + w) * inv + 92.0).to_i32() + 1, 0)
+    let x1 = drip.gfx.imin(((-qb - w) * inv + 92.0).to_i32(), COLS - 1)
+    if x0 > x1 { return false }
+    // How fast the discriminant falls at the ball's edge, so that one pixel's worth of it is the edge's softness.
+    let depth = std.f32.max(-b0 / LENS, 0.5)
+    let crisp = LENS * b.ir / (2.0 * depth * a0)
+    let keep = if clear < 1.0 { (1.0 - clear) * 0.6 } else { 0.0 }
+    let before: f32 = 0.0
+    let i = x0
+    while i <= x1 {
+        // Every second pixel is traced; the one between is their average, with its own exact edge.
+        let x = i.to_f32() - 92.0
+        let disc = (qa * x + 2.0 * qb) * x + qc
+        let v = s.shine(b, ox, oy, oz, dx + s.rx * x, dy, dz + s.rz * x, a0 + x * x, b0 + b1 * x, disc, clear < 1.0) * clear
+        if i > x0 {
+            let m = x - 1.0
+            lay(mut to, (i - 1).to_u32(), (v + before) * 0.5, keep, ((qa * m + 2.0 * qb) * m + qc) * crisp)
+        }
+        lay(mut to, i.to_u32(), v, keep, disc * crisp)
+        before = v
+        i += 2
+    }
+    if i - 1 == x1 {
+        let m = x1.to_f32() - 92.0
+        lay(mut to, x1.to_u32(), before, keep, ((qa * m + 2.0 * qb) * m + qc) * crisp)
+    }
+    true
+}
+
+/// Puts light `v` on a pixel that the ball covers by `cover`; `keep` of the floor still shows through a mirror image.
+@inline(always)
+fn lay(mut to: [u8], at: u32, v: f32, keep: f32, cover: f32) {
+    let under = to[at].to_f32()
+    let u = std.f32.min(v + under * keep, 127.0)
+    to[at] = (if cover >= 1.0 { u } else { under + (u - under) * std.f32.max(cover, 0.0) }).to_u8()
+}
+
+/// The light a ray (rx, ry, rz) brings back from a ball: its own dull red, and what it mirrors.
+@inline(always)
+fn Scene.shine(s: Scene, b: Ball, ox: f32, oy: f32, oz: f32, rx: f32, ry: f32, rz: f32, aa: f32, bb: f32, disc: f32, dim: bool) -> f32 {
+    let ia = rsqrt(aa)
+    // Where the ray lands, from the ball's centre, and which way the surface faces there.
+    let t = -(bb + root(disc)) * ia * ia
+    let qx = ox + rx * t
+    let qy = oy + ry * t
+    let qz = oz + rz * t
+    let nx = qx * b.ir
+    let ny = qy * b.ir
+    let nz = qz * b.ir
+    let into = (rx * nx + ry * ny + rz * nz) * ia
+    // The reflected ray, unit length.
+    let k = 2.0 * into
+    let mx = rx * ia - k * nx
+    let my = ry * ia - k * ny
+    let mz = rz * ia - k * nz
+    let g = 1.0 + into
+    let g2 = g * g
+    let soft = 0.5 + 0.35 * ny - 0.25 * nx
+    let far = if dim { s.dimly(mx, -my) } else { s.seen(qx + b.x, qy + b.y, qz + b.z, mx, my, mz) }
+    14.0 + 58.0 * soft * soft + far * (0.12 + 0.88 * g2 * g2)
+}
+
+/// What a reflected ray meets: another ball, the floor, or the lamps overhead.
+@inline(always)
+@overflow(wrap)
+fn Scene.seen(s: Scene, px: f32, py: f32, pz: f32, mx: f32, my: f32, mz: f32) -> f32 {
+    let best: f32 = 1000.0
+    let found: f32 = -1.0
+    for b in s.balls {
+        let ox = px - b.x
+        let oy = py - b.y
+        let oz = pz - b.z
+        let h = ox * mx + oy * my + oz * mz
+        // Behind, or the ball it left.
+        if h < 0.0 {
+            let c = ox * ox + oy * oy + oz * oz - b.r2
+            let d = h * h - c
+            if d > 0.0 && c > 0.02 {
+                let t = -h - root(d)
+                if t < best {
+                    best = t
+                    // Its shade there: how much it faces up and towards the light.
+                    found = 0.5 + (0.35 * (oy + my * t) - 0.25 * (ox + mx * t)) * b.ir
+                }
+            }
+        }
+    }
+    if found >= 0.0 { return 24.0 + 170.0 * found * found }
+    if my < -0.02 {
+        let t = py * over(-my)
+        let x = ((px + mx * t) * 256.0).to_i32()
+        let z = ((pz + mz * t) * 256.0).to_i32()
+        return if (x ^ z) & 256 == 0 { 8.0 } else { 90.0 * over(1.0 + t * t * 0.03) }
+    }
+    s.above(mx, my, mz)
+}
+
+/// The same for the floor's image, which is too dark to show more than the nearer lamp.
+@inline(always)
+fn Scene.dimly(s: Scene, mx: f32, my: f32) -> f32 {
+    if my < 0.1 { return 14.0 }
+    let off = (mx + 0.9 * my).abs() * 5.0
+    if off < 3.0 * my { s.lamp * 2.6 } else { 8.0 }
+}
+
+/// Two long lamps on the ceiling and a red horizon.
+@inline(always)
+fn Scene.above(s: Scene, mx: f32, my: f32, mz: f32) -> f32 {
+    if my < 0.0 { return 8.0 }
+    let i = over(my + 0.08)
+    let u = mx * i
+    let w = mz * i
+    let one = std.f32.clamp(3.0 - (u + 0.9).abs() * 5.0, 0.0, 1.0) * std.f32.clamp(6.0 - w.abs() * 3.2, 0.0, 1.0)
+    let two = std.f32.clamp(2.0 - (u - 1.3).abs() * 6.0, 0.0, 1.0) * std.f32.clamp(6.0 - w.abs() * 3.2, 0.0, 1.0)
+    (one * 3.4 + two * 2.2) * s.lamp + s.glow * 160.0 + 60.0 * std.f32.max(0.35 - my, 0.0)
+}

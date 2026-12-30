@@ -1,0 +1,209 @@
+/// SPI2 and its DMA channel, driven straight from the registers: the ESP-IDF SPI driver is not used at all.
+/// Register layout: ESP32-S3 technical reference manual, chapters "SPI Controller" and "GDMA Controller".
+/// The transfer sequence follows Halo (MIT, PopaSpinka), which found what the panel needs.
+namespace drip.spi
+
+const GPIO: u32 = 0x6000_4000
+const GPIO_OUT_SET: u32 = 0x6000_4008
+const GPIO_OUT_CLEAR: u32 = 0x6000_400c
+const GPIO_ENABLE_SET: u32 = 0x6000_4024
+const GPIO_OUT_SEL: u32 = 0x6000_4554
+const IO_MUX: u32 = 0x6000_9004
+const CLK_EN0: u32 = 0x600c_0018
+const RST_EN0: u32 = 0x600c_0020
+/// SPI2 itself, and its DMA interface: ESP-IDF's start-up switches both off when its own driver is not linked in.
+const SPI2_BITS: u32 = 0x40_0040
+
+const CMD: u32 = 0x6002_4000
+const ADDR: u32 = 0x6002_4004
+const CTRL: u32 = 0x6002_4008
+const CLOCK: u32 = 0x6002_400c
+const USER: u32 = 0x6002_4010
+const USER1: u32 = 0x6002_4014
+const USER2: u32 = 0x6002_4018
+const MS_DLEN: u32 = 0x6002_401c
+const MISC: u32 = 0x6002_4020
+const DMA_CONF: u32 = 0x6002_4030
+const INT_CLR: u32 = 0x6002_4038
+const W0: u32 = 0x6002_4098
+const SLAVE: u32 = 0x6002_40e0
+const CLK_GATE: u32 = 0x6002_40e8
+
+const CMD_USR: u32 = 0x0100_0000
+const CMD_UPDATE: u32 = 0x0080_0000
+const USER_COMMAND: u32 = 0x8000_0000
+const USER_ADDR: u32 = 0x4000_0000
+const USER_MOSI: u32 = 0x0800_0000
+const USER_QUAD: u32 = 0x2000
+/// Eight command bits, and end a transfer whose FIFO ran dry instead of sending rubbish.
+const COMMAND_8_BITS: u32 = 0x7800_0000
+const DMA_FIFO_EMPTY: u32 = 1
+const CTRL_IDLE_HIGH: u32 = 0x003c_0000
+const DMA_TX: u32 = 0x1000_0000
+const DMA_FIFO_RESET: u32 = 0x8000_0000
+const DMA_CONF_BASE: u32 = 0x0018_0000
+
+const GDMA: u32 = 0x6003_f000
+const GDMA_STRIDE: u32 = 0xc0
+const OUT_CONF0: u32 = 0x60
+const OUT_INT_RAW: u32 = 0x68
+const OUT_INT_ENA: u32 = 0x70
+const OUT_INT_CLR: u32 = 0x74
+const OUT_LINK: u32 = 0x80
+const OUT_PERI_SEL: u32 = 0xa8
+pub const TOTAL_EOF: u32 = 8
+
+pub const PIN_CS: u32 = 12
+const CS_BIT: u32 = 0x1000
+
+/// 80 MHz straight from the APB clock, or that divided by two.
+pub const FAST: u32 = 0x8000_0000
+pub const SLOW: u32 = 0x1001
+
+@overflow(wrap)
+fn route(pin: u32, signal: u32) needs { drip.Hw } {
+    drip.Hw.reg_write(IO_MUX + pin * 4, 0x1800u32)
+    drip.Hw.reg_write(GPIO_OUT_SEL + pin * 4, signal)
+    drip.Hw.reg_write(GPIO_ENABLE_SET, 1u32 << pin)
+}
+
+@inline(always)
+pub fn cs_low() needs { drip.Hw } { drip.Hw.reg_write(GPIO_OUT_CLEAR, CS_BIT) }
+
+@inline(always)
+pub fn cs_high() needs { drip.Hw } { drip.Hw.reg_write(GPIO_OUT_SET, CS_BIT) }
+
+/// Base address of our GDMA transmit channel's registers.
+@overflow(wrap)
+pub fn channel(index: u32) -> u32 { GDMA + index * GDMA_STRIDE }
+
+@overflow(wrap)
+pub fn init(chan: u32) needs { drip.Hw } {
+    drip.Hw.lock()
+    drip.set_bits(CLK_EN0, SPI2_BITS)
+    drip.set_bits(RST_EN0, SPI2_BITS)
+    drip.clear_bits(RST_EN0, SPI2_BITS)
+    drip.Hw.unlock()
+
+    cs_high()
+    drip.Hw.reg_write(IO_MUX + PIN_CS * 4, 0x1800u32)
+    drip.Hw.reg_write(GPIO_OUT_SEL + PIN_CS * 4, 256u32)
+    drip.Hw.reg_write(GPIO_ENABLE_SET, CS_BIT)
+    route(11u32, 101u32) // FSPICLK
+    route(4u32, 103u32)  // FSPID, data 0
+    route(5u32, 102u32)  // FSPIQ, data 1
+    route(6u32, 105u32)  // FSPIWP, data 2
+    route(7u32, 104u32)  // FSPIHD, data 3
+
+    drip.Hw.reg_write(CLK_GATE, 7u32)
+    drip.Hw.reg_write(SLAVE, 0u32)
+    drip.Hw.reg_write(USER, 0u32)
+    drip.Hw.reg_write(CTRL, CTRL_IDLE_HIGH)
+    drip.Hw.reg_write(USER1, (23u32 << 27u32) | 0x1_0000u32)
+    // No hardware chip select: CS is an ordinary pin, held low for a whole transfer.
+    drip.Hw.reg_write(MISC, 0x3fu32)
+    drip.Hw.reg_write(DMA_CONF, DMA_CONF_BASE)
+    set_clock(SLOW)
+
+    // Burst reads, end-of-frame when the last byte has left the FIFO, connected to SPI2 (peripheral 0).
+    drip.Hw.reg_write(chan + OUT_CONF0, 1u32)
+    drip.Hw.reg_write(chan + OUT_CONF0, 0x38u32)
+    drip.Hw.reg_write(chan + OUT_PERI_SEL, 0u32)
+    drip.Hw.reg_write(chan + OUT_INT_CLR, 0xffu32)
+    drip.Hw.reg_write(chan + OUT_INT_ENA, TOTAL_EOF)
+}
+
+pub fn set_clock(value: u32) needs { drip.Hw } { drip.Hw.reg_write(CLOCK, value) }
+
+@inline(always)
+pub fn busy() -> bool needs { drip.Hw } { drip.Hw.reg_read(CMD) & CMD_USR != 0u32 }
+
+/// Lets the registers above take effect, then starts the transfer.
+@inline(always)
+fn go() needs { drip.Hw } {
+    cs_low()
+    drip.Hw.reg_write(CMD, CMD_UPDATE)
+    while drip.Hw.reg_read(CMD) & CMD_UPDATE != 0u32 {}
+    drip.Hw.reg_write(CMD, CMD_USR)
+}
+
+@inline(always)
+pub fn finish() needs { drip.Hw } {
+    while busy() {}
+    cs_high()
+}
+
+/// A panel command with `bytes` (0 to 4) of data, first byte lowest in `data`. Takes about a microsecond, waited for.
+@overflow(wrap)
+pub fn command(cmd: u32, data: u32, bytes: u32) needs { drip.Hw } {
+    drip.Hw.reg_write(INT_CLR, 0x1000u32)
+    drip.Hw.reg_write(USER2, COMMAND_8_BITS | 0x02u32)
+    drip.Hw.reg_write(ADDR, cmd << 16u32)
+    drip.Hw.reg_write(DMA_CONF, DMA_CONF_BASE)
+    if bytes == 0u32 {
+        drip.Hw.reg_write(USER, USER_COMMAND | USER_ADDR)
+    } else {
+        drip.Hw.reg_write(USER, USER_COMMAND | USER_ADDR | USER_MOSI)
+        drip.Hw.reg_write(W0, data)
+        drip.Hw.reg_write(MS_DLEN, bytes * 8u32 - 1u32)
+    }
+    go()
+    finish()
+}
+
+/// Starts sending pixels ("memory write continue") on four lines. `desc` is room for DMA descriptors.
+@overflow(wrap)
+pub fn pixels(chan: u32, desc: u32, buffer: u32, bytes: u32) needs { drip.Hw } {
+    let at = buffer
+    let left = bytes
+    let d = desc
+    while left > 0u32 {
+        let n = if left > 4092u32 { 4092u32 } else { left }
+        left -= n
+        let last = if left == 0u32 { 0x4000_0000u32 } else { 0u32 }
+        drip.Hw.reg_write(d, 0x8000_0000u32 | last | (n << 12u32) | n)
+        drip.Hw.reg_write(d + 4, at)
+        drip.Hw.reg_write(d + 8, if left == 0u32 { 0u32 } else { d + 12u32 })
+        at += n
+        d += 12u32
+    }
+    drip.Hw.reg_write(USER2, COMMAND_8_BITS | 0x32u32)
+    drip.Hw.reg_write(ADDR, 0x003c_0000u32)
+    drip.Hw.reg_write(USER, USER_COMMAND | USER_ADDR | USER_MOSI | USER_QUAD)
+    drip.Hw.reg_write(MS_DLEN, bytes * 8u32 - 1u32)
+    // Empty both FIFOs, then point the channel at the list and let it fill them before the clock starts.
+    drip.Hw.reg_write(chan + OUT_CONF0, 0x39u32)
+    drip.Hw.reg_write(chan + OUT_CONF0, 0x38u32)
+    // One step a write: released and enabled at once, SPI never asks the DMA for data.
+    drip.Hw.reg_write(DMA_CONF, DMA_CONF_BASE | DMA_FIFO_RESET)
+    drip.Hw.reg_write(DMA_CONF, DMA_CONF_BASE)
+    drip.Hw.reg_write(INT_CLR, 0x1002u32)
+    drip.Hw.reg_write(DMA_CONF, DMA_CONF_BASE | DMA_TX)
+    drip.Hw.reg_write(chan + OUT_INT_CLR, 0xffu32)
+    drip.Hw.reg_write(chan + OUT_LINK, (desc & 0xf_ffffu32) | 0x20_0000u32)
+    // The clock must not start before the first bytes are here: SPI would count out a whole strip of nothing, and the
+    // DMA would then wait for ever to deliver it.
+    let tries: u32 = 0
+    while tries < 1000u32 && drip.Hw.reg_read(DMA_CONF) & DMA_FIFO_EMPTY != 0u32 { tries += 1 }
+    go()
+}
+
+/// Reads and clears the channel's interrupt; true when a whole strip has left the DMA.
+@overflow(wrap)
+pub fn sent(chan: u32) -> bool needs { drip.Hw } {
+    let st = drip.Hw.reg_read(chan + OUT_INT_RAW)
+    drip.Hw.reg_write(chan + OUT_INT_CLR, st)
+    st & TOTAL_EOF != 0u32
+}
+
+/// After a stalled transfer: stop the channel and empty the FIFOs.
+@overflow(wrap)
+pub fn abort(chan: u32) needs { drip.Hw } {
+    drip.Hw.reg_write(chan + OUT_LINK, 0x10_0000u32)
+    drip.Hw.reg_write(chan + OUT_CONF0, 0x39u32)
+    drip.Hw.reg_write(chan + OUT_CONF0, 0x38u32)
+    drip.Hw.reg_write(DMA_CONF, DMA_CONF_BASE | DMA_FIFO_RESET)
+    drip.Hw.reg_write(DMA_CONF, DMA_CONF_BASE)
+    drip.Hw.reg_write(chan + OUT_INT_CLR, 0xffu32)
+    cs_high()
+}
