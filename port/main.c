@@ -280,13 +280,13 @@ static void helper_task(void *arg) {
   }
 }
 
-typedef struct { float dt; uint32_t touch; float ax, ay, az; uint32_t fps, nets, scan, dropped, boot; } Input;
+typedef struct { float dt; uint32_t touch; float ax, ay, az; uint32_t nets, scan, boot; } Input;
 static volatile int want_scene = -1;
 static volatile bool want_shot, shot_ready, want_bench, want_layers, verbose = true;
 static uint16_t *shot;
 
 /* Everything Blood should know, then one step of the app. */
-static void step(float dt, uint32_t fps, uint32_t dropped) {
+static void step(float dt) {
   BloodInstance *in = &at[AT_FRAME];
   static Input i;
   static int16_t pcm[512];
@@ -294,7 +294,7 @@ static void step(float dt, uint32_t fps, uint32_t dropped) {
   static bool mic_on;
   if (fake_on && (int32_t)(hw_micros() - fake_until) > 0) fake_on = false;
   i.dt = dt, i.touch = fake_on ? fake_touch : touch_word;
-  i.ax = grav[0], i.ay = grav[1], i.az = grav[2], i.fps = fps, i.scan = air_state, i.dropped = dropped, i.boot = boot_down;
+  i.ax = grav[0], i.ay = grav[1], i.az = grav[2], i.scan = air_state, i.boot = boot_down;
   if (want_scene >= 0) drip_goto(in, BLOOD_TO_WASM(app), want_scene), want_scene = -1;
   for (int k = 0; k < 4 && xQueueReceive(air_found, &it, 0); k++)
     drip_found(in, BLOOD_TO_WASM(app), BLOOD_TO_WASM(it.name), it.len, it.kind, it.rssi, it.key);
@@ -310,7 +310,7 @@ static void step(float dt, uint32_t fps, uint32_t dropped) {
 static void frame_task(void *arg) {
   frame_task_h = xTaskGetCurrentTaskHandle();
   BloodInstance *in = &at[AT_FRAME];
-  uint32_t last = 0, frames = 0, missed = 0, dropped = 0, fps = 590, report = hw_micros(), worst = 0, up = 0;
+  uint32_t last = 0, frames = 0, missed = 0, fps = 590, report = hw_micros(), worst = 0, up = 0;
   struct { uint32_t count, start, period; } scan;
   for (;;) {
     drip_panel_scan(in, BLOOD_TO_WASM(&scan));
@@ -319,11 +319,11 @@ static void frame_task(void *arg) {
       drip_panel_scan(in, BLOOD_TO_WASM(&scan));
     }
     const uint32_t late = last ? scan.count - last - 1 : 0;
-    missed += late, dropped += late;
+    missed += late;
     const uint32_t passes = last ? scan.count - last : 1;
     last = scan.count;
     const uint32_t t0 = hw_micros();
-    step(passes * scan.period * 1e-6f, fps, dropped);
+    step(passes * scan.period * 1e-6f);
     up += hw_micros() - t0;
     job.start = scan.start, job.period = scan.period;
     job.turn = 0;

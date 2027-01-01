@@ -87,7 +87,7 @@ for (let n = 0; now <= Math.max(...at) + FRAME; n++, now += FRAME) {
   }
   f32(input, 1)[0] = FRAME; u32(input, 9)[1] = word;
   f32(input, 5)[2] = tilt[0] * (tilt.length > 2 ? Math.sin(now * tilt[2]) : 1); f32(input, 5)[3] = tilt[1]; f32(input, 5)[4] = 0;
-  u32(input, 9)[5] = 591; u32(input, 9)[6] = names.length; u32(input, 9)[7] = 1; u32(input, 10)[8] = 0; u32(input, 10)[9] = boots.some((t) => now >= t && now < t + 0.1) ? 1 : 0;
+  u32(input, 9)[5] = names.length; u32(input, 9)[6] = 1; u32(input, 9)[7] = boots.some((t) => now >= t && now < t + 0.1) ? 1 : 0;
   x.drip_update(app, input, lut, 4096, ...PACK, ...SKY);
   if (shots.length < at.length && now >= at[shots.length]) shots.push(draw());
 }

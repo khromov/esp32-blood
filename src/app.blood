@@ -67,10 +67,8 @@ pub struct Input {
     pub ax: f32   // gravity on the screen, in g: right and down are positive
     pub ay: f32
     pub az: f32
-    pub fps: u32  // in tenths
     pub nets: u32
     pub scan: u32 // 0 idle, 1 looking for networks, 2 for bluetooth
-    pub dropped: u32 // frames the panel had to show twice since the start
     pub boot: u32    // the BOOT button is down
 }
 
@@ -110,7 +108,6 @@ pub fn drip_start(mut app: App, mut lut: [u16]) needs { Hw } {
     app.shown_flash = 0u32
     app.shown_gain = 256u32
     drip.gfx.palette(mut lut, 256u32, 0u32)
-    drip.link.put(drip.link.VOLUME, 200u32)
     drip.link.put(drip.link.COLOR, 128u32)
     app.enter(BEAT)
 }

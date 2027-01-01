@@ -13,6 +13,11 @@ const NAMES: [[u8; 9]; 4] = [b"pulse    ", b"heartbeat", b"drip     ", b"rush   
 const NAME_X: [i32; 4] = [24, 90, 192, 249]
 const NAME_W: [i32; 4] = [45, 81, 36, 36]
 const DRUM: [[u8; 5]; 4] = [b"kick ", b"snare", b"hat  ", b"bass "]
+/// The volume: bars that rise to the right, ending where the + key below ends. A finger may land well outside them.
+const VOL_X: i32 = 254
+const VOL_BARS: i32 = 13
+const VOL_STEP: i32 = 7
+const VOL_W: i32 = 88
 const DIGIT: [[u8; 1]; 8] = [b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8"]
 
 @repr(C)
@@ -20,6 +25,7 @@ pub struct Beat {
     pub pattern: u32
     preset: u32
     bpm: u32
+    volume: u32        // where the finger left it, 0 to 256
     playing: bool
     painting: bool     // a drag sets or clears steps, whichever its first pad did
     paint_on: bool
@@ -39,6 +45,7 @@ pub struct Beat {
 
 pub fn Beat.start(mut b: Beat) needs { drip.Hw } {
     b.playing = true
+    b.turn(226u32)
     b.bpm_shown = 96.0
     b.under = 24.0
     b.under_w = 45.0
@@ -58,6 +65,12 @@ fn Beat.send(b: Beat) needs { drip.Hw } {
     drip.link.put(drip.link.PATTERN, if b.playing { b.pattern } else { 0u32 })
     drip.link.put(drip.link.BPM, b.bpm)
     drip.link.put(drip.link.PLAYING, if b.playing { 1u32 } else { 0u32 })
+}
+
+/// Loudness goes with the square: to the ear, half way up is then about half as loud. It counts in every scene.
+fn Beat.turn(mut b: Beat, to: u32) needs { drip.Hw } {
+    b.volume = to
+    drip.link.put(drip.link.VOLUME, to * to / 256)
 }
 
 fn tempo(bpm: u32, by: i32) -> u32 { std.num.clamp(bpm.to_i32() + by, 60, 180).to_u32() }
@@ -112,6 +125,12 @@ pub fn Beat.update(mut b: Beat, f: drip.Finger, h: drip.link.Heard, dt: f32) nee
         }
     }
 
+    // The volume: touch or drag. Left of the bars is silence.
+    if f.down && f.x0 > 200 && f.y0 < 70 {
+        let to = std.num.clamp((f.x - VOL_X) * 256 / VOL_W, 0, 256).to_u32()
+        if to != b.volume { b.turn(to) }
+    }
+
     // Holding the drop is the way to the other thing.
     let on_drop = f.down && !f.moved && f.x0 < 170 && f.y0 < 62
     b.hold = if on_drop { std.f32.min(b.hold + dt * 0.9, 1.0) } else { std.f32.max(b.hold - dt * 3.0, 0.0) }
@@ -148,18 +167,19 @@ pub fn number(mut ink: [u8], top: i32, x: i32, y: i32, art: [u8], font: u32, n: 
 @overflow(wrap)
 pub fn Beat.draw(b: Beat, app: drip.App, mut ink: [u8], top: i32, art: [u8]) {
     let tables: [u32] = app.screens
-    // Header: the lockup, and what the machine is doing.
+    // Header: the lockup, and the volume.
     if top < 64 {
         let dip = if b.hold > 0.0 { 1 } else { 0 }
         let red = if b.hold > 0.0 { drip.gfx.RED + (b.hold * 40.0).to_u32() } else { drip.gfx.RED }
         if b.hold > 0.0 { drip.gfx.ring(mut ink, top, tables, 40, 42, (b.hold * 300.0).to_i32() + 20, 60, 30, drip.gfx.RED) }
         drip.gfx.print(mut ink, top, 26, 18 + dip, art, drip.art.DROP_S, 27, 38, red)
         drip.gfx.print(mut ink, top, 61, 18 + dip, art, drip.art.WORD_S, 102, 38, drip.gfx.RED + (b.sing * 14.0).to_u32())
-        let fps = app.in.fps
-        let w = number(mut ink, top, 262, 24, art, drip.art.SMALL, fps / 10, drip.gfx.DIM)
-        drip.gfx.text(mut ink, top, 262 + w, 24, art, drip.art.SMALL, b" frames/s", drip.gfx.FAINT, 0)
-        let d = number(mut ink, top, 262, 40, art, drip.art.SMALL, std.num.min(app.in.dropped, 9999u32), drip.gfx.DIM)
-        drip.gfx.text(mut ink, top, 262 + d, 40, art, drip.art.SMALL, b" dropped", drip.gfx.FAINT, 0)
+        drip.gfx.text(mut ink, top, VOL_X - 28, 41, art, drip.art.SMALL, b"vol", drip.gfx.FAINT, 0)
+        let lit = (b.volume.to_i32() * VOL_BARS + 128) / 256
+        for i in 0..VOL_BARS {
+            let h = 4 + i * 5 / 3
+            drip.gfx.rect(mut ink, top, VOL_X + i * VOL_STEP, 54 - h, 4, h, if i < lit { drip.gfx.RED } else { drip.gfx.LINE })
+        }
     }
 
     if top + 16 > 62 && top < Y0 + 4 * ROW {
