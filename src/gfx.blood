@@ -70,6 +70,7 @@ fn ink_rgb(ink: u32) -> (u32, u32, u32) {
 }
 
 /// Fills the 16 tables. `gain` is brightness out of 256; `flash` pushes the reds up the ramp by that many inks.
+@inline(never)
 @overflow(wrap)
 pub fn palette(mut lut: [u16], gain: u32, flash: u32)
     requires lut.len() == 4096
@@ -166,6 +167,7 @@ pub fn rect(mut ink: [u8], top: i32, x: i32, y: i32, w: i32, h: i32, v: u32) {
 }
 
 /// An outline one pixel wide.
+@inline(never)
 pub fn frame(mut ink: [u8], top: i32, x: i32, y: i32, w: i32, h: i32, v: u32) {
     rect(mut ink, top, x, y, w, 1, v)
     rect(mut ink, top, x, y + h - 1, w, 1, v)
@@ -278,6 +280,7 @@ const ALL: u32 = 0xffff_ffff
 const EACH: u32 = 0x0101_0101
 
 /// Ready-made screens: for every fullness from 0 to 63, eight rows of eight pixels, as masks of four.
+@inline(never)
 @overflow(wrap)
 pub fn screens(mut t: [u32]) requires t.len() == 1024 {
     for d in 0..64u32 {

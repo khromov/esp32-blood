@@ -12,8 +12,9 @@ from pathlib import Path
 
 w2c2, wasm, out = str(Path(sys.argv[1]).resolve()), Path(sys.argv[2]), Path(sys.argv[3])
 HOT = re.compile(r"drip_(gfx|dither|draw|spi_|synth|audio_block|panel_(dma_isr|te_isr|send|passed|scan|kick|window)|(beat|vessel|hear|air|show|trace|rays)_\w*(draw|row|sparks|tone|weather|crack|joint|scene|ball|ground|spread|seen|trace_row|layer))")
-# Called once a strip or less: these can run from flash, and the radios need the room.
-COLD = re.compile(r"(Beat_draw|Air_draw|Hear_draw|Show_crack|gfx_frame|gfx_screens|gfx_palette|spi_init)$")
+# Called once a strip or less: these can run from flash, and the radios need the room. They are `@inline(never)` in Blood:
+# inlined into a HOT caller they would land in internal RAM after all, and add their stack frames to its own.
+COLD = ("Beat_draw", "Air_draw", "Hear_draw", "Show_crack", "gfx_frame", "gfx_screens", "gfx_palette", "spi_init")
 
 
 def leb(b, i):
@@ -107,7 +108,7 @@ for sym, esc in re.findall(rf"\b({module}Export\d+_(\w+))\(", head):
     exports.append((sym, plain(esc)))
 exports = sorted(set(exports), key=lambda e: e[1])
 
-protos, traps, hot = [], 0, 0
+protos, traps, hot, cold = [], 0, 0, set()
 pat = re.compile(r"^((?:void|U32|U64|F32|F64) f(\d+)\([^)]*\)) \{\n(.*?)^\}", re.M | re.S)
 
 
@@ -132,7 +133,9 @@ def fix(m):
         body = "  return 0;\n" if sig.startswith("U32") else ""
     elif re.search(r"UNREACHABLE;\n\s*L0:;\n$", body) and "goto L0;" not in body:
         attr += " __attribute__((noreturn,cold,noinline))"
-    elif HOT.search(name) and not COLD.search(name):
+    elif name.endswith(COLD):
+        cold.add(name)
+    elif HOT.search(name):
         hot += 1
         attr += " BLOOD_HOT"
     protos.append(f"{sig} {attr};")
@@ -154,4 +157,7 @@ lines += [f"#define {name} {sym}" for sym, name in exports if name.startswith("d
 left = [n for n in fn.values() if re.search(r"__blood_wasm_(host|instance|retire)", n) and not re.search(r"host_(enter|leave)$", n)]
 if left:
     sys.exit(f"new runtime hooks that may not expect several threads, look at them first: {left}")
+lost = [c for c in COLD if not any(n.endswith(c) for n in cold)]
+if lost:
+    sys.exit(f"inlined, so probably in internal RAM now: {lost}. Mark them @inline(never), or take them out of COLD")
 print(f"blood.c: {end} bytes of RAM; {len(protos)} functions, {hot} in internal RAM, {len(exports)} exports, {len(imports)} imports")

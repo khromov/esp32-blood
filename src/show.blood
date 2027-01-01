@@ -277,6 +277,7 @@ const CHANT_LEN: [u32; 3] = [5, 11, 11]
 const RAYS: [[i8; 2]; 12] = [[127, 8], [112, 60], [70, 106], [12, 126], [-40, 120], [-90, 90], [-120, 40], [-126, -14], [-96, -82], [-30, -123], [44, -119], [104, -72]]
 
 /// The glass between you and it gives way: twelve crooked rays, tied together by broken rings.
+@inline(never)
 @overflow(wrap)
 fn Show.crack(s: Show, mut ink: [u8], top: i32) {
     let reach = (s.cracks * 9.0).to_i32()

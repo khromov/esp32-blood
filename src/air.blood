@@ -71,6 +71,7 @@ pub fn Air.update(mut a: Air, f: drip.Finger, dt: f32) {
     }
 }
 
+@inline(never)
 @overflow(wrap)
 pub fn Air.draw(a: Air, mut ink: [u8], top: i32, art: [u8]) {
     if top + 16 <= TOP || top >= TOP + VIEW { return }

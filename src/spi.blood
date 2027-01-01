@@ -77,6 +77,7 @@ pub fn cs_high() needs { drip.Hw } { drip.Hw.reg_write(GPIO_OUT_SET, CS_BIT) }
 @overflow(wrap)
 pub fn channel(index: u32) -> u32 { GDMA + index * GDMA_STRIDE }
 
+@inline(never)
 @overflow(wrap)
 pub fn init(chan: u32) needs { drip.Hw } {
     drip.Hw.lock()

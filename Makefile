@@ -14,10 +14,10 @@ CFLAGS := @$(IDF)/flags/c_flags @$(IDF)/flags/defines -iprefix $(IDF)/include/ @
 FAST  := -O2 -mno-strict-align -fno-jump-tables -DW2C2_ALLOW_FP_CONTRACTION=1 -ffp-contract=fast -fno-math-errno -fno-trapping-math -funsafe-math-optimizations
 
 all: $(B)/drip.bin
-$(B)/drip.wasm: $(BLOOD_SRC) src/art.blood tools/wasm-ld.sh
+$(B)/drip.wasm: $(BLOOD_SRC) src/art.blood tools/wasm-ld.sh Makefile
 	@mkdir -p $(B)/blood
 	BLOOD_CPU=-mno-simd128 BLOOD_WASM_LD=$(CURDIR)/tools/wasm-ld.sh blood build drip --emit cdylib \
-	  --target wasm32-unknown-unknown --opt 2 -o $@
+	  --target wasm32-unknown-unknown --opt 2 --wasm-stack-size 4608 -o $@
 $(B)/blood/blood.c: $(B)/drip.wasm tools/wasm2c.py
 	python3 tools/wasm2c.py .tools/w2c2/build/w2c2 $< $(B)/blood
 $(B)/blood.o: $(B)/blood/blood.c port/port.h port/w2c2_base.h

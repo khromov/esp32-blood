@@ -109,6 +109,7 @@ const COLS: i32 = 96
 const INKS: [u8; 6] = [40, 64, 80, 92, 108, 127]
 
 /// One strip of the surface. The grid is 7 rows for the strip's 4 cells: one above and two below, for slopes.
+@inline(never)
 @overflow(wrap)
 pub fn Vessel.draw(v: Vessel, mut ink: [u8], top: i32) {
     if top >= 416 { return }

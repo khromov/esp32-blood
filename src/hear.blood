@@ -127,6 +127,7 @@ pub fn Hear.update(mut h: Hear, dt: f32) {
     h.fill += (want - h.fill) * std.f32.min(dt * (if want > h.fill { 22.0 } else { 3.5 }), 1.0)
 }
 
+@inline(never)
 @overflow(wrap)
 pub fn Hear.draw(h: Hear, mut ink: [u8], top: i32, tables: [u32], art: [u8]) {
     let cx = 184

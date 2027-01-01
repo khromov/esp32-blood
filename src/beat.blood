@@ -144,6 +144,7 @@ pub fn number(mut ink: [u8], top: i32, x: i32, y: i32, art: [u8], font: u32, n: 
     (4 - i).to_i32() * (font >> 24u32).to_i32()
 }
 
+@inline(never)
 @overflow(wrap)
 pub fn Beat.draw(b: Beat, app: drip.App, mut ink: [u8], top: i32, art: [u8]) {
     let tables: [u32] = app.screens
