@@ -28,6 +28,10 @@ pub struct Show {
     orbit: f32          // the camera's place in a baked orbit, in frames
     at: u32             // the frame being shown, as an address in the pack
     shift: i32
+    shot: u32           // 0 to 4 a baked shot, 9 the live scene
+    beat: u32
+    jolt: f32           // the snare tears the picture: 1 to 0
+    luck: u32
     fade: f32
     punch: f32          // a caption lands: 1 to 0
     cracks: f32
@@ -63,6 +67,10 @@ pub fn Show.start(mut s: Show) {
     s.cracks = 0.0
     s.white = 0.0
     s.slam = 0u32
+    s.shot = 0u32
+    s.beat = 0u32
+    s.jolt = 0.0
+    s.luck = 0u32
     s.slam_age = 9.0
     s.bolt_age = 9.0
     for k in 0..DROPS {
@@ -88,59 +96,73 @@ fn Show.strike(mut s: Show) {
     }
 }
 
-/// Which baked shot a phase shows, or 9 for the scene that is traced live.
-fn shot(phase: u32) -> u32 {
-    if phase == 2u32 { 9u32 } else if phase == 3u32 { drip.rays.MACRO } else if phase == 4u32 { drip.rays.CROWN } else if phase == 5u32 || phase == 6u32 { drip.rays.FROZEN } else if phase == 7u32 { drip.rays.WORD } else { drip.rays.DROP }
-}
+/// The edit: what each beat of each bar shows. 0 the drop, 1 the drop up close, 2 frozen blood, 3 the crown, 4 the word,
+/// 9 the scene that is traced live.
+const CUTS: [[u8; 4]; 19] = [
+    b"0000", b"0000", b"0011",
+    b"9999", b"9999", b"9999", b"9999",
+    b"1111", b"1122",
+    b"3333", b"3322", b"3333", b"3311", b"3213",
+    b"2222", b"2222",
+    b"4444", b"4434", b"4444"]
 
 @overflow(wrap)
 pub fn Show.update(mut s: Show, h: drip.link.Heard, f: drip.Finger, ax: f32, ay: f32, clap: bool, dt: f32, pack: [u32], mut sky: [u8]) {
     s.age += dt
     // The first blocks can still belong to the scene before.
-    let live = s.age > 0.3
-    let bar = h.bar.to_i32() - 3
+    let live = s.age > 0.25
+    let bar = if live { h.bar.to_i32() } else { 0 }
+    let beat = if live { (h.step >> 2u32) & 3u32 } else { 0u32 }
     let was = s.phase
-    s.phase = if live { drip.song.phase(bar) } else { 0u32 }
+    s.phase = drip.song.phase(bar)
     let p = s.phase
     let kick = live && h.hits & 1u32 != 0u32
     let snare = live && h.hits & 2u32 != 0u32
+    let hard = snare && h.snare > 0.6
     if p != was {
-        s.orbit = 0.0
-        s.punch = 1.0
-        s.fade = if p == 1u32 { 1.0 } else { 0.0 }
+        s.lamps.flash = 1.0
+        if p == 4u32 { s.white = 0.55 }
     }
     if live && h.bar != s.bar { s.punch = 1.0 }
     s.bar = h.bar
-    s.fade = std.f32.min(s.fade + dt * (if p == 0u32 { 0.22 } else { 5.0 }), 1.0)
-    s.punch *= 1.0 - std.f32.min(dt * 9.0, 1.0)
+    s.fade = std.f32.min(s.fade + dt * 0.95, 1.0)
+    s.punch *= 1.0 - std.f32.min(dt * 11.0, 1.0)
 
     // The lamps. A finger is one too.
-    let fall = 1.0 - std.f32.min(dt * 6.5, 1.0)
+    let fall = 1.0 - std.f32.min(dt * 8.5, 1.0)
     s.lamps.key = if kick { 1.0 } else { s.lamps.key * fall }
-    s.lamps.rim = if snare { 1.0 } else { s.lamps.rim * fall }
-    s.lamps.low += (h.bass - s.lamps.low) * std.f32.min(dt * 12.0, 1.0)
+    s.lamps.rim = if snare { std.f32.max(h.snare, 0.4) } else { s.lamps.rim * fall }
+    s.lamps.tick = if live && h.hits & 4u32 != 0u32 { 1.0 } else { s.lamps.tick * (1.0 - std.f32.min(dt * 14.0, 1.0)) }
+    s.lamps.low += (h.bass - s.lamps.low) * std.f32.min(dt * 18.0, 1.0)
     s.lamps.flash *= 1.0 - std.f32.min(dt * 11.0, 1.0)
     if f.pressed || (clap && p == 5u32) { s.lamps.flash = 0.7 }
-    if snare && p == 4u32 { s.strike() }
+    if hard && p == 4u32 { s.strike() }
     s.bolt_age += dt
+    s.jolt = if hard && p != 0u32 && p != 3u32 { 1.0 } else { s.jolt * (1.0 - std.f32.min(dt * 13.0, 1.0)) }
+    if hard { s.luck += 5 }
 
-    let speed = if p == 5u32 { 5.0 } else if p == 6u32 { 60.0 * (0.3 + s.cracks) } else if p == 3u32 { 15.0 } else { 24.0 }
-    s.turn += dt * speed
+    // The sky drifts, and every kick shoves it on.
+    let speed = if p == 5u32 { 8.0 } else if p == 6u32 { 80.0 * (0.3 + s.cracks) } else if p == 3u32 { 30.0 } else { 44.0 }
+    s.turn += dt * speed + (if kick && p != 5u32 { 9.0 } else { 0.0 })
     if s.turn > 256.0 { s.turn -= 256.0 }
     s.lean += (ax * 70.0 - s.lean) * std.f32.min(dt * 9.0, 1.0)
 
+    let k = (CUTS[std.num.clamp(bar, 0, 18).to_u32()][beat] - '0').to_u32()
+    // A cut lands somewhere else on the orbit each time.
+    if k != s.shot { s.orbit = s.unit() * 11.0 }
+    s.shot = k
+    s.beat = beat
     if drip.rays.ready(pack, sky) {
         if !s.dark {
             s.dark = true
             drip.rays.darken(mut sky)
         }
-        let k = shot(p)
         if k < 5u32 {
             drip.rays.light(mut sky, s.lamps)
             let n = drip.rays.frames(pack, k).to_f32()
             // The crown's orbit is a loop. The others swing out and back.
-            let rate = if p == 4u32 { 22.0 } else if p == 6u32 { 12.0 + 34.0 * s.cracks } else if p == 7u32 { 5.0 } else { 6.0 }
-            s.orbit += dt * rate
+            let rate = if k == drip.rays.CROWN { 34.0 } else if p == 5u32 { 9.0 } else if p == 6u32 { 16.0 + 44.0 * s.cracks } else if k == drip.rays.WORD { 10.0 } else { 20.0 }
+            s.orbit += dt * rate + (if kick && p == 4u32 { 1.5 } else { 0.0 })
             let i = if k == drip.rays.CROWN {
                 while s.orbit >= n { s.orbit -= n }
                 s.orbit
@@ -149,29 +171,30 @@ pub fn Show.update(mut s: Show, h: drip.link.Heard, f: drip.Finger, ax: f32, ay:
                 if s.orbit < n { s.orbit } else { n * 2.0 - 2.0 - s.orbit }
             } else { 0.0 }
             s.at = drip.rays.find(pack, k, i.to_u32())
+        } else {
+            let key = s.lamps.key
+            let rim = s.lamps.rim
+            s.scene.move_on(dt, key, rim, ax, (bar - 3).to_u32())
         }
     }
-    s.shift = if p < 2u32 { (s.lamps.key * 3.0).to_i32() } else { 0 }
-    if p == 2u32 {
-        let beat = s.lamps.key
-        let hit = s.lamps.rim
-        s.scene.move_on(dt, beat, hit, ax)
-    }
+    // The kick is felt: everything drops a few pixels and comes back.
+    s.shift = (s.lamps.key * s.lamps.key * 7.0).to_i32()
 
-    if p == 6u32 { s.cracks = std.f32.min(s.cracks + dt * 0.45, 1.0) }
-    if p == 7u32 && s.slam == 0u32 {
-        s.white = 1.0
-        s.slam = 1u32
-        s.slam_age = 0.0
-        s.lamps.flash = 1.0
+    if p == 6u32 { s.cracks = std.f32.min(s.cracks + dt * 0.66, 1.0) }
+    if p == 7u32 {
+        if s.slam == 0u32 {
+            s.white = 1.0
+            s.lamps.flash = 1.0
+        }
+        // One headline a beat.
+        let want = if bar > 16 { 3u32 } else { std.num.min(beat + 1, 3u32) }
+        if want != s.slam {
+            s.slam = want
+            s.slam_age = 0.0
+        }
     }
-    if s.white > 0.0 { s.white = std.f32.max(s.white - dt * 1.1, 0.001) }
+    s.white = std.f32.max(s.white - dt * 1.9, 0.0)
     s.slam_age += dt
-    if s.slam > 0u32 && s.slam < 4u32 && s.slam_age > 0.577 {
-        s.slam += 1
-        s.slam_age = 0.0
-        s.lamps.key = 1.0
-    }
     if live && bar >= drip.song.END_BAR { s.over = true }
     s.gain = if p == 0u32 { s.fade * s.fade } else { 1.0 }
 
@@ -185,8 +208,8 @@ fn Show.pour(mut s: Show, ax: f32, dt: f32) {
     s.slant = (lean * 256.0).to_i32()
     for i in 0..DROPS {
         let r = s.rain[i]
-        r.x += (ax * 260.0 + 150.0) * r.v * dt
-        r.y += 760.0 * r.v * dt
+        r.x += (ax * 330.0 + 210.0) * r.v * dt
+        r.y += 1060.0 * r.v * dt
         if r.y - r.len * 1.5 > 448.0 {
             r.y = -4.0
             r.x = s.unit() * 520.0 - 100.0
@@ -198,16 +221,18 @@ fn Show.pour(mut s: Show, ax: f32, dt: f32) {
     }
 }
 
-/// One caption a bar, from bar 0. Empty bars let the picture speak.
-const CAPTION: [[u8; 18]; 21] = [
-    b"STUPIDLY FAST     ", b"MEMORY-SAFE       ", b"TYPED EFFECTS     ", b"NO GC             ", b"RAY-TRACED LIVE   ", b"BOUNCE BY BOUNCE  ", b"NO GPU            ", b"NO FRAMEBUFFER    ", b"                  ", b"                  ", b"                  ", b"                  ", b"LIT BY THE DRUMS  ", b"TILT IT           ", b"NO GC             ", b"240 MHZ           ", b"NO MERCY          ", b"NONE              ", b"                  ", b"                  ", b"                  "]
-const CAPTION_LEN: [u32; 21] = [13, 11, 13, 5, 15, 16, 6, 14, 0, 0, 0, 0, 16, 7, 5, 7, 8, 4, 0, 0, 0]
+/// One headline a bar. Empty bars let the picture speak.
+const CAPTION: [[u8; 16]; 19] = [
+    b"                ", b"STUPIDLY FAST   ", b"MEMORY-SAFE     ", b"RAY-TRACED LIVE ", b"BOUNCE BY BOUNCE", b"NO GPU          ", b"NO FRAMEBUFFER  ", b"                ", b"TYPED EFFECTS   ", b"NO GC           ", b"240 MHZ         ", b"TILT IT         ", b"LIT BY THE DRUMS", b"FASTER          ", b"                ", b"                ", b"                ", b"                ", b"                "]
+const CAPTION_LEN: [u32; 19] = [0, 13, 11, 15, 16, 6, 14, 0, 13, 5, 7, 7, 16, 6, 0, 0, 0, 0, 0]
 
 @overflow(wrap)
 pub fn Show.draw(s: Show, mut ink: [u8], top: i32, tables: [u32], art: [u8], pack: [u32], sky: [u8]) {
     let p = s.phase
-    if p == 2u32 { s.scene.draw(mut ink, top) }
-    else if drip.rays.ready(pack, sky) && s.at != 0u32 { drip.rays.draw(mut ink, top, pack, sky, s.at, (s.turn + s.lean).to_i32().to_u32(), s.shift) }
+    if s.shot == 9u32 { s.scene.draw(mut ink, top) }
+    else if drip.rays.ready(pack, sky) && s.at != 0u32 {
+        drip.rays.draw(mut ink, top, pack, sky, s.at, (s.turn + s.lean).to_i32().to_u32(), s.shift, (s.jolt * 4.4 - 0.4).to_i32(), s.luck)
+    }
 
     if p == 4u32 { drip.gfx.streaks(mut ink, top, s.streaks[0..DROPS], s.slant) }
     if s.bolt_age < 0.26 && p == 4u32 {
@@ -221,35 +246,34 @@ pub fn Show.draw(s: Show, mut ink: [u8], top: i32, tables: [u32], art: [u8], pac
     }
     if p == 6u32 { s.crack(mut ink, top) }
 
-    let bar = s.bar.to_i32() - 3
-    if bar >= 0 && bar < 18 && s.age > 0.3 {
-        let i = bar.to_u32()
-        let n = CAPTION_LEN[i]
+    let bar = s.bar
+    if bar < 19u32 && s.age > 0.25 {
+        let n = CAPTION_LEN[bar]
         if n > 0u32 {
             // It lands: a little high and bright, then sits.
-            let t: [u8; 18] = CAPTION[i]
-            let w = drip.gfx.stamp_width(n.to_u64())
-            drip.gfx.stamp(mut ink, top, 184 - w / 2, 398 - (s.punch * 14.0).to_i32(), art, t[0..n.to_u64()], if s.punch > 0.5 { drip.gfx.ROSE } else { drip.gfx.RED }, i, false)
+            let t: [u8; 16] = CAPTION[bar]
+            let w = drip.gfx.headline_width(n.to_u64())
+            drip.gfx.headline(mut ink, top, 184 - w / 2, 380 - (s.punch * 22.0).to_i32(), art, t[0..n.to_u64()], if s.punch > 0.45 { drip.gfx.ROSE } else { drip.gfx.RED }, bar)
         }
     }
     if p == 7u32 {
-        for i in 0..4u32 {
+        for i in 0..3u32 {
             if i < s.slam {
                 let from = (i * 12).to_u64()
                 let t: [u8] = CHANT[from..from + CHANT_LEN[i].to_u64()]
-                let w = drip.gfx.stamp_width(t.len())
+                let w = drip.gfx.headline_width(t.len())
                 let fresh = i + 1 == s.slam && s.slam_age < 0.1
-                drip.gfx.stamp(mut ink, top, 184 - w / 2 + (if i & 1u32 == 0u32 { -6 } else { 6 }), 24 + i.to_i32() * 26, art, t, if fresh { drip.gfx.BONE } else { drip.gfx.RED }, i + 11, false)
+                drip.gfx.headline(mut ink, top, 184 - w / 2 + (if i & 1u32 == 0u32 { -8 } else { 8 }), 4 + i.to_i32() * 45, art, t, if fresh { drip.gfx.BONE } else { drip.gfx.RED }, i + 11)
             }
         }
-        // The hit: white, burning off through the screen.
-        let left = (s.white * 80.0).to_i32() - 12
-        if left > 0 { drip.gfx.wash(mut ink, top, tables, drip.gfx.BONE, left) }
     }
+    // A hit: white, burning off through the screen.
+    let left = (s.white * 80.0).to_i32() - 12
+    if left > 0 { drip.gfx.wash(mut ink, top, tables, drip.gfx.BONE, left) }
 }
 
-const CHANT: [u8; 48] = b"NO-GC       ZERO-UNSAFE PROVED-SAFE NO-MERCY    "
-const CHANT_LEN: [u32; 4] = [5, 11, 11, 8]
+const CHANT: [u8; 36] = b"NO-GC       ZERO-UNSAFE PROVED-SAFE "
+const CHANT_LEN: [u32; 3] = [5, 11, 11]
 const RAYS: [[i8; 2]; 12] = [[127, 8], [112, 60], [70, 106], [12, 126], [-40, 120], [-90, 90], [-120, 40], [-126, -14], [-96, -82], [-30, -123], [44, -119], [104, -72]]
 
 /// The glass between you and it gives way: twelve crooked rays, tied together by broken rings.
@@ -285,7 +309,7 @@ fn joint(i: u32, k: i32) -> (i32, i32) {
 @export("drip_layer")
 pub fn drip_layer(app: drip.App, which: u32, top: i32, mut ink: [u8], art: [u8], pack: [u32], sky: [u8]) {
     if ink.len() != 5888 { return }
-    if which < 5u32 && drip.rays.ready(pack, sky) { drip.rays.draw(mut ink, top, pack, sky, drip.rays.find(pack, which, 5u32), 30u32, 0) }
+    if which < 5u32 && drip.rays.ready(pack, sky) { drip.rays.draw(mut ink, top, pack, sky, drip.rays.find(pack, which, 5u32), 30u32, 0, 0, 0u32) }
     if which == 5u32 { app.show.scene.draw(mut ink, top) }
     if which == 6u32 { drip.gfx.streaks(mut ink, top, app.show.streaks[0..DROPS], app.show.slant) }
 }

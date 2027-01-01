@@ -133,8 +133,8 @@ pub fn App.go(mut app: App, scene: u32) {
     app.wipe = 0.0001
 }
 
-/// What the scene needs from the board: 1 the microphone, 2 wireless scans, 4 memory for the sky.
-/// `pack` holds the baked rays, `sky` the light they end in: empty unless the show runs.
+/// What the scene needs from the board: 1 the microphone, 2 wireless scans.
+/// `pack` holds the baked rays, `sky` the light they end in.
 @export("drip_update")
 @overflow(wrap)
 pub fn drip_update(mut app: App, in: Input, mut lut: [u16], pack: [u32], mut sky: [u8]) -> u32 needs { Hw } {
@@ -193,8 +193,7 @@ pub fn drip_update(mut app: App, in: Input, mut lut: [u16], pack: [u32], mut sky
         app.shown_gain = gain
         drip.gfx.palette(mut lut, gain, flash)
     }
-    if app.scene == SHOW { return if app.show.phase == 5u32 { 5u32 } else { 4u32 } }
-    if app.scene == MIC { 1u32 } else if app.scene == AIR { 2u32 } else { 0u32 }
+    if app.scene == MIC || (app.scene == SHOW && app.show.phase == 5u32) { 1u32 } else if app.scene == AIR { 2u32 } else { 0u32 }
 }
 
 const TABS: [[u8; 4]; 4] = [b"beat", b"tilt", b"mic ", b"air "]

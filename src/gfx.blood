@@ -538,6 +538,18 @@ pub fn stamp(mut ink: [u8], top: i32, x: i32, y: i32, art: [u8], s: [u8], fg: u3
     text(mut ink, top, x + 5, y + 1, art, drip.art.BOLD, s, if hollow { fg } else { BLACK }, 1)
 }
 
+/// How wide `headline` draws a label of `n` letters.
+@overflow(wrap)
+pub fn headline_width(n: u64) -> i32 { n.to_u32().to_i32() * 18 + 22 }
+
+/// The same stamp at twice the size, for reading from across the room.
+@overflow(wrap)
+pub fn headline(mut ink: [u8], top: i32, x: i32, y: i32, art: [u8], s: [u8], fg: u32, seed: u32) {
+    if y >= top + ROWS || y + 42 <= top { return }
+    torn(mut ink, top, x, y, headline_width(s.len()), 42, art, fg, seed)
+    text(mut ink, top, x + 11, y + 2, art, drip.art.BIG, s, BLACK, 0)
+}
+
 /// A sprite of ink indices. Inks under 19 are its glow and only darken into black; 0 is empty.
 @overflow(wrap)
 pub fn sprite(mut ink: [u8], top: i32, x: i32, y: i32, art: [u8], at: u32, size: i32) {

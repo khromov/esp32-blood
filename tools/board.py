@@ -1,6 +1,7 @@
 """Drives the board over USB: one connection, short waits.
 usage: board.py PORT STEP...   a step is a console command ("scene 1", "tap 40 40 1500"), "wait S", "stats" (the next
-report line) or "png FILE" (a screenshot of what is being drawn)."""
+report line), "png FILE" (a screenshot of what is being drawn) or "lit PERCENT" (fails when less of the screen shows anything:
+a frame rate says nothing about whether there is a picture)."""
 import os, re, select, struct, sys, time, tty, zlib
 
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -15,6 +16,10 @@ def pump(until, limit):
     while time.time() < end and not until(buf):
         if select.select([fd], [], [], 0.05)[0]:
             buf += os.read(fd, 65536)
+        # A crash is shown once: the board restarts and would repeat it for ever.
+        if b"Backtrace:" in buf and buf.rstrip(b"\r").endswith(b"\n"):
+            at = max(buf.find(b"BLOOD TRAP"), 0)
+            sys.exit("CRASHED: " + buf[at:].split(b"ELF file")[0].decode(errors="replace").strip())
     return until(buf)
 
 
@@ -52,13 +57,18 @@ for step in sys.argv[2:]:
         print(f"{len(got)} s: missed {sum(g[1] for g in got)} frames in all, slowest second {min(g[0] for g in got)} fps")
         print("missed by second:", " ".join(str(g[1]) for g in got))
         print("worst:", min(got)[2][:200])
-    elif step.startswith("png "):
+    elif step.startswith(("png ", "lit ")):
         os.write(fd, b"shot\n")
         size = 368 * 448 * 2
         mark = b"SHOT\r\n" if pump(lambda b: b"SHOT\r\n" in b or b"SHOT\n" in b, 3) and b"SHOT\r\n" in buf else b"SHOT\n"
         if pump(lambda b: mark in b and len(b.split(mark, 1)[1]) >= size, 6):
-            png(step[4:], buf.split(mark, 1)[1][:size])
-            print("saved", step[4:])
+            raw = buf.split(mark, 1)[1][:size]
+            if step.startswith("png "):
+                png(step[4:], raw)
+                print("saved", step[4:])
+            else:
+                lit = 100 * sum(raw[i] | raw[i + 1] != 0 for i in range(0, size, 2)) / (size // 2)
+                print(f"{'ok' if lit >= float(step[4:]) else 'NO PICTURE'}: {lit:.0f}% of the screen is lit")
         else:
             print("no screenshot")
         buf = b""

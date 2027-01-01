@@ -3,4 +3,5 @@ Package {
     name: "bake"
     version: "0.1.0"
     entry: "bake.main"
+    toolchain: "0.0.28"
 }

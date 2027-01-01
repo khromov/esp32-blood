@@ -34,6 +34,7 @@ pub struct Beat {
     pop: [f32; 32]     // seconds since a pad was touched
     hit: [f32; 4]      // each drum's ring, 1 to 0
     repeat: f32
+    sing: f32          // the tune's last note, 1 to 0: the word glows with it
 }
 
 pub fn Beat.start(mut b: Beat) needs { drip.Hw } {
@@ -56,6 +57,7 @@ fn Beat.load(mut b: Beat, i: u32) needs { drip.Hw } {
 fn Beat.send(b: Beat) needs { drip.Hw } {
     drip.link.put(drip.link.PATTERN, if b.playing { b.pattern } else { 0u32 })
     drip.link.put(drip.link.BPM, b.bpm)
+    drip.link.put(drip.link.PLAYING, if b.playing { 1u32 } else { 0u32 })
 }
 
 fn tempo(bpm: u32, by: i32) -> u32 { std.num.clamp(bpm.to_i32() + by, 60, 180).to_u32() }
@@ -67,6 +69,7 @@ pub fn Beat.update(mut b: Beat, f: drip.Finger, h: drip.link.Heard, dt: f32) nee
         b.hit[i] = if h.hits & (1u32 << i.to_u32()) != 0u32 { 1.0 } else { b.hit[i] * (1.0 - std.f32.min(dt * 9.0, 1.0)) }
     }
     for p in mut b.pop { p += dt }
+    b.sing = if h.hits & 16u32 != 0u32 { 1.0 } else { b.sing * (1.0 - std.f32.min(dt * 6.0, 1.0)) }
 
     // Pads: a tap or a drag across them. The first pad decides whether the drag adds or removes.
     if f.pressed { b.painting = f.y0 >= Y0 && f.y0 < Y0 + 4 * ROW }
@@ -150,7 +153,7 @@ pub fn Beat.draw(b: Beat, app: drip.App, mut ink: [u8], top: i32, art: [u8]) {
         let red = if b.hold > 0.0 { drip.gfx.RED + (b.hold * 40.0).to_u32() } else { drip.gfx.RED }
         if b.hold > 0.0 { drip.gfx.ring(mut ink, top, tables, 40, 42, (b.hold * 300.0).to_i32() + 20, 60, 30, drip.gfx.RED) }
         drip.gfx.print(mut ink, top, 26, 18 + dip, art, drip.art.DROP_S, 27, 38, red)
-        drip.gfx.print(mut ink, top, 61, 18 + dip, art, drip.art.WORD_S, 102, 38, drip.gfx.RED)
+        drip.gfx.print(mut ink, top, 61, 18 + dip, art, drip.art.WORD_S, 102, 38, drip.gfx.RED + (b.sing * 14.0).to_u32())
         let fps = app.in.fps
         let w = number(mut ink, top, 262, 24, art, drip.art.SMALL, fps / 10, drip.gfx.DIM)
         drip.gfx.text(mut ink, top, 262 + w, 24, art, drip.art.SMALL, b" frames/s", drip.gfx.FAINT, 0)

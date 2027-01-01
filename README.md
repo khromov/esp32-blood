@@ -10,7 +10,7 @@ A ray-traced demo and a drum machine for the
 
 ## Build
 
-Needs Blood 0.0.24 and:
+Needs Blood 0.0.28 and:
 
 ```sh
 brew install arduino-cli lld cmake esptool uv node

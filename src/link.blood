@@ -17,6 +17,8 @@ pub const MADE: u32 = 72      // blocks made so far
 pub const HEARD: u32 = 73     // the sample leaving the speaker, written by the C side
 pub const LOAD: u32 = 74      // share of one core the synth takes, in 1/1000
 pub const SKIP: u32 = 75      // bars of the song to leave out at the start, for testing
+pub const PLAYING: u32 = 76   // the drum machine runs, and its tune with it
+pub const SEED: u32 = 77      // chance, from the chip's noise source, once at start
 const RING: u32 = 128         // 128 blocks of two words
 
 pub const SILENT: u32 = 0

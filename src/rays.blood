@@ -26,7 +26,7 @@ pub fn find(pack: [u32], shot: u32, frame: u32) -> u32 {
 
 /// The lamps, each as bright as the drum it belongs to: 0 to 1.
 @repr(C) @derive(Copy)
-pub struct Lamps { pub key: f32, pub rim: f32, pub low: f32, pub flash: f32 }
+pub struct Lamps { pub key: f32, pub rim: f32, pub low: f32, pub tick: f32, pub flash: f32 }
 
 /// A soft-edged rectangle of light.
 @overflow(wrap)
@@ -68,7 +68,7 @@ pub fn light(mut sky: [u8], l: Lamps) {
     }
     lamp(mut sky, 78, 114, 14, 60, 6, 120.0 + l.key * 135.0 + l.flash * 255.0, low)
     lamp(mut sky, 164, 182, 6, 64, 4, 60.0 + l.rim * 195.0 + l.flash * 255.0, low)
-    lamp(mut sky, 18, 52, 28, 44, 5, 70.0 + l.rim * 60.0 + l.flash * 200.0, low)
+    lamp(mut sky, 18, 52, 28, 44, 5, 40.0 + l.tick * 190.0 + l.flash * 200.0, low)
     lamp(mut sky, 206, 246, 40, 54, 5, 50.0 + l.low * 120.0 + l.flash * 200.0, low)
 }
 
@@ -86,22 +86,33 @@ pub fn darken(mut sky: [u8]) {
     }
 }
 
-/// One strip of a frame. `turn` moves the sky round, in 1/256 of a circle; `shift` slides the picture down.
+/// One strip of a frame. `turn` moves the sky round, in 1/256 of a circle; `shift` slides the picture down. `pull` above
+/// zero tears it: some bands of eight rows jump sideways, up to that many times twelve pixels. `luck` picks which.
 @overflow(wrap)
-pub fn draw(mut ink: [u8], top: i32, pack: [u32], sky: [u8], at: u32, turn: u32, shift: i32) {
+pub fn draw(mut ink: [u8], top: i32, pack: [u32], sky: [u8], at: u32, turn: u32, shift: i32, pull: i32, luck: u32) {
     if sky.len() != 32768 { return }
     let row: i32 = 0
     while row < 16 {
         let y = row + top - shift
         let from = if y >= 0 && y < 448 { pack[at + y.to_u32()] } else { 0u32 }
+        let chance = ((y.to_u32() >> 3u32) + luck) * 2654435761u32
+        let jump = if pull > 0 && (chance >> 28u32) < 7u32 { (((chance >> 20u32) & 7u32).to_i32() - 3) * pull * 4 } else { 0 }
         // A row is a chain of runs: the last one says so.
         let more = from != 0u32
         while more {
             let run = pack[from]
             let n = (run >> 16u32) & 0x1ffu32
-            let x = (row * 368).to_u32() + (run & 0x1ffu32)
             from += 1
-            trace_row(mut ink[x.to_u64()..(x + n).to_u64()], pack[from.to_u64()..(from + n).to_u64()], sky, turn)
+            // What a torn band pushes off the screen is cut away.
+            let x = (run & 0x1ffu32).to_i32() + jump
+            let skip = drip.gfx.imax(-x, 0)
+            let keep = drip.gfx.imin(n.to_i32(), 368 - x) - skip
+            if keep > 0 {
+                let p = (row * 368 + x + skip).to_u32().to_u64()
+                let q = (from + skip.to_u32()).to_u64()
+                let k = keep.to_u32().to_u64()
+                trace_row(mut ink[p..p + k], pack[q..q + k], sky, turn)
+            }
             from += n
             more = run >> 31u32 == 0u32
         }

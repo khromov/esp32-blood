@@ -1,0 +1,85 @@
+namespace drip.melody
+
+fn fresh(seed: u32) -> Tune {
+    let t = Tune { seed: 1u32, bar: 0u32, chords: [0; 4], first: [0; 16], other: [0; 16] }
+    t.start(seed)
+    t
+}
+
+test "the flat second always falls home, and no chord follows itself" {
+    for seed in 0..60u32 {
+        let t = fresh(seed)
+        assert t.chord() == HOME
+        let last = t.chord()
+        for _ in 0..80u32 {
+            t.next()
+            if t.bar % 2u32 == 0u32 {
+                if last == FLAT_SECOND { assert t.chord() == HOME }
+                assert t.chord() != last
+                last = t.chord()
+            }
+        }
+    }
+}
+
+test "every note is in D Phrygian and in a singable range" {
+    let heard: u32 = 0
+    for seed in 0..60u32 {
+        let t = fresh(seed)
+        for _ in 0..32u32 {
+            for step in 0..8u32 {
+                let d = t.at(step)
+                if d != REST {
+                    let n = pitch(d, 62)
+                    heard += 1
+                    assert n >= 50 && n <= 84
+                    let k = (n - 50) % 12
+                    assert k == 0 || k == 1 || k == 3 || k == 5 || k == 7 || k == 8 || k == 10
+                }
+            }
+            t.next()
+        }
+    }
+    assert heard > 5000
+}
+
+test "a phrase breathes at its end and is neither empty nor crowded" {
+    for seed in 0..200u32 {
+        let t = fresh(seed)
+        assert t.first[14] == REST && t.first[15] == REST
+        let n: u32 = 0
+        for d in t.first { if d != REST { n += 1 } }
+        assert n >= 3 && n <= 14
+    }
+}
+
+test "after a leap the line turns back by one step" {
+    let leaps: u32 = 0
+    for seed in 0..200u32 {
+        let t = fresh(seed)
+        let at: i32 = 0
+        let leapt: i32 = 0
+        for d in t.first {
+            if d != REST {
+                if leapt > 0 { assert d == at - 1 }
+                if leapt < 0 { assert d == at + 1 }
+                leapt = if d - at > 3 { 1 } else if at - d > 3 { -1 } else { 0 }
+                if leapt != 0 { leaps += 1 }
+                at = d
+            }
+        }
+    }
+    assert leaps > 100
+}
+
+test "different seeds give different tunes" {
+    let same: u32 = 0
+    for seed in 0..50u32 {
+        let a = fresh(seed)
+        let b = fresh(seed + 1)
+        let equal = true
+        for i in 0..16u64 { if a.first[i] != b.first[i] { equal = false } }
+        if equal { same += 1 }
+    }
+    assert same <= 1
+}

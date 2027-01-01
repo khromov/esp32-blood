@@ -30,11 +30,12 @@ const art = room(assets.length); new Uint8Array(mem.buffer).set(assets, art);
 const app = room(x.drip_app_size()), lut = room(8192), ink = room(5888), strip = room(11776), input = room(64);
 const f32 = (p, n) => new Float32Array(mem.buffer, p, n), u32 = (p, n) => new Uint32Array(mem.buffer, p, n);
 const rays = room(pack.length); new Uint8Array(mem.buffer).set(pack, rays);
-const sky = room(32768), PACK = [rays, pack.length >> 2]; let SKY = [sky, 0];
+const sky = room(32768), PACK = [rays, pack.length >> 2]; const SKY = [sky, 32768];
 const sound = x.drip_audio_size ? { s: room(x.drip_audio_size()), delay: room(65536), verb: room(32768), pcm: room(128) } : null;
 const mic = room(1024 * 2), nets = room(64 * 48);
+page[77] = Number(arg("seed", 1));
 if (sound) x.drip_audio_start(sound.s);
-if (bar0 !== undefined) page[75] = Number(bar0) + 3; // start the song at this bar
+if (bar0 !== undefined) page[75] = Number(bar0); // start the song at this bar
 x.drip_start(app, lut, 4096);
 if (scene) x.drip_goto?.(app, scene);
 
@@ -68,6 +69,7 @@ for (let n = 0; now <= Math.max(...at) + FRAME; n++, now += FRAME) {
     if (wav) pcm.push(Buffer.from(new Uint8Array(mem.buffer, sound.pcm, 128).slice()));
     made += 64;
   }
+  if (process.argv.includes("--solo")) page[65] = 0; // no drums: only the tune
   page[73] = (now * RATE) >>> 0;
   let word = 0;
   for (const [t, tx, ty, ms, tx2, ty2] of touches) if (now >= t && now < t + ms / 1000) {
@@ -86,7 +88,7 @@ for (let n = 0; now <= Math.max(...at) + FRAME; n++, now += FRAME) {
   f32(input, 1)[0] = FRAME; u32(input, 9)[1] = word;
   f32(input, 5)[2] = tilt[0] * (tilt.length > 2 ? Math.sin(now * tilt[2]) : 1); f32(input, 5)[3] = tilt[1]; f32(input, 5)[4] = 0;
   u32(input, 9)[5] = 591; u32(input, 9)[6] = names.length; u32(input, 9)[7] = 1; u32(input, 10)[8] = 0; u32(input, 10)[9] = boots.some((t) => now >= t && now < t + 0.1) ? 1 : 0;
-  SKY = [sky, x.drip_update(app, input, lut, 4096, ...PACK, ...SKY) & 4 ? 32768 : 0];
+  x.drip_update(app, input, lut, 4096, ...PACK, ...SKY);
   if (shots.length < at.length && now >= at[shots.length]) shots.push(draw());
 }
 const c = Math.min(cols, shots.length), rows = Math.ceil(shots.length / c), gap = 8, SW = c * (W + gap) - gap, SH = rows * (H + gap) - gap;

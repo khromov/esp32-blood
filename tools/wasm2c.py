@@ -12,6 +12,8 @@ from pathlib import Path
 
 w2c2, wasm, out = str(Path(sys.argv[1]).resolve()), Path(sys.argv[2]), Path(sys.argv[3])
 HOT = re.compile(r"drip_(gfx|dither|draw|spi_|synth|audio_block|panel_(dma_isr|te_isr|send|passed|scan|kick|window)|(beat|vessel|hear|air|show|trace|rays)_\w*(draw|row|sparks|tone|weather|crack|joint|scene|ball|ground|spread|seen|trace_row|layer))")
+# Called once a strip or less: these can run from flash, and the radios need the room.
+COLD = re.compile(r"(Beat_draw|Air_draw|Hear_draw|Show_crack|gfx_frame|gfx_screens|gfx_palette|spi_init)$")
 
 
 def leb(b, i):
@@ -123,9 +125,14 @@ def fix(m):
         body = f'  blood_trap("{trap[1]}", {args});\n'
     elif re.search(r"__blood_export_(enter|leave)$", name):
         body = ""  # only keeps a breadcrumb for Blood's own trap report, shared by both cores
+    elif re.search(r"__blood_wasm_host_(enter|leave)$", name):
+        # From 0.0.27: one counter around every call to C, to retire an instance after a trap. It takes a memory to have
+        # one thread. Here two cores, the audio task and the interrupts share it, and would trip each other. A trap ends
+        # the program anyway.
+        body = "  return 0;\n" if sig.startswith("U32") else ""
     elif re.search(r"UNREACHABLE;\n\s*L0:;\n$", body) and "goto L0;" not in body:
         attr += " __attribute__((noreturn,cold,noinline))"
-    elif HOT.search(name):
+    elif HOT.search(name) and not COLD.search(name):
         hot += 1
         attr += " BLOOD_HOT"
     protos.append(f"{sig} {attr};")
@@ -144,4 +151,7 @@ end = heap_base(wasm.read_bytes())
 lines.append(f"#define BLOOD_RAM_BYTES {(end + 63) & ~63}")
 lines += [f"#define {name} {sym}" for sym, name in exports if name.startswith("drip_")]
 (out / "blood_exports.h").write_text("\n".join(lines) + "\n")
+left = [n for n in fn.values() if re.search(r"__blood_wasm_(host|instance|retire)", n) and not re.search(r"host_(enter|leave)$", n)]
+if left:
+    sys.exit(f"new runtime hooks that may not expect several threads, look at them first: {left}")
 print(f"blood.c: {end} bytes of RAM; {len(protos)} functions, {hot} in internal RAM, {len(exports)} exports, {len(imports)} imports")

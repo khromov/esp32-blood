@@ -44,6 +44,14 @@ pub struct Synth {
     bass: Tone
     arp: Tone
     lead: Fm
+    second: Fm         // the lead's harmony, a fifth above
+    clank: Fm
+    tom: Drum
+    crash: Noise
+    tune: drip.melody.Tune
+    singing: bool
+    gate: f32          // the pad, chopped: 1 when it opens, falling
+    chop: bool
     bells: [Fm; 3]
     bell_next: u32
     pad_ph: [u32; 8]
@@ -233,7 +241,7 @@ fn Synth.pad(mut s: Synth, mut out: [f32], mut room: [f32]) {
             s.pad_ph[k] = ph
         }
     }
-    let g = s.pad_amp
+    let g = s.pad_amp * (if s.chop { s.gate * 2.1 } else { 1.0 })
     for i in 0..N {
         let (low, _) = f.run(sum[i])
         out[i] += low * g
@@ -295,19 +303,43 @@ fn Synth.chord(mut s: Synth, notes: [u8; 4], level: f32, open: f32) {
     s.pad_open = open
 }
 
-const BASS_LINE: [u8; 8] = [38, 38, 41, 43, 41, 45, 43, 45]
-
 fn Synth.drum(mut s: Synth, row: u32, step: u32) {
     if row == 0u32 { s.hit_kick(1.0, 48.0, 140.0, 0.99955) }
     else if row == 1u32 { s.hit_snare(0.9, 0.9986) }
     else if row == 2u32 { s.hit_hat(0.8, 0.9972) }
-    else { s.hit_bass(BASS_LINE[step & 7u32].to_u32(), 0.85, 0.99965) }
+    else { s.hit_bass(s.tune.bass(step), 0.85, 0.99965) }
 }
 
-/// One step of the drum machine: an eighth note.
+/// One step of the drum machine, an eighth note: the pads that are on, and the tune behind them.
 @overflow(wrap)
-fn Synth.step_beat(mut s: Synth, pattern: u32) {
+fn Synth.step_beat(mut s: Synth, pattern: u32) needs { drip.Hw } {
+    let play = drip.link.get(drip.link.PLAYING) != 0u32
+    if play && !s.singing {
+        s.step = 0u32
+        s.tune.start(drip.link.get(drip.link.SEED) ^ (s.block * 2654435761u32))
+    } else if play && s.step == 0u32 { s.tune.next() }
+    s.singing = play
     for r in 0..4u32 { if pattern >> (r * 8 + s.step) & 1u32 != 0u32 { s.drum(r, s.step) } }
+    if !play {
+        s.pad_to = 0.0
+        s.lead.fall = 0.999
+        return
+    }
+    if s.step == 0u32 { s.chord(s.tune.voices(), 0.034, 0.30) }
+    let d = s.tune.at(s.step)
+    if d != drip.melody.REST {
+        let n = inc(drip.melody.pitch(d, 62))
+        // On the one it slides in from the semitone above, as the song's hook does.
+        let from = if s.step == 0u32 && s.tune.bar & 1u32 == 0u32 { inc(drip.melody.pitch(d, 62) + 1) } else { n }
+        s.lead = lead_note(s.lead.ph, from, n, 0.24, 1.7, 1u32)
+        // Strong beats get a bell on top.
+        if s.step & 3u32 == 0u32 { s.ring_bell(drip.melody.pitch(d + 7, 62), 0.10) }
+        s.hits = s.hits | 16u32
+    } else if s.lead.hold > 0u32 { s.lead.hold -= 1 } else { s.lead.fall = 0.99975 }
+}
+
+fn lead_note(ph: u32, from: u32, to: u32, amp: f32, index: f32, hold: u32) -> Fm {
+    Fm { ph, mod_ph: 0u32, inc: from, target: to, ratio: 1.0, amp, fall: 0.99996, index, index_fall: 0.992, hold }
 }
 
 /// One sixteenth of the song.
@@ -316,50 +348,76 @@ fn Synth.step_song(mut s: Synth) {
     let bar = s.bar
     let st = s.step
     let ph = drip.song.phase(bar)
+    let all = drip.song.full(bar)
     let k = drip.song.kick(bar, st)
-    let t = drip.song.taiko(bar, st)
-    if k > 0.0 { s.hit_kick(k, 46.25, 170.0, 0.99962) } else if t > 0.0 { s.hit_kick(t * 0.8, 61.7, 60.0, 0.99975) }
+    if k > 0.0 { s.hit_kick(k, 46.25, 190.0, if bar == 18 { 0.99985 } else { 0.99945 }) }
+    let t = drip.song.tom(bar, st)
+    if t > 0.0 { s.tom = Drum { ph: 0u32, amp: t * 0.8, fall: 0.9993, sweep: 1.0, base: 118.0 - st.to_f32() * 3.5, range: 90.0, click: t * 0.4 } }
     let sn = drip.song.snare(bar, st)
-    if sn > 0.0 { s.hit_snare(sn, 0.99905) }
+    // Rolls grow towards the bar line.
+    if sn > 0.0 { s.hit_snare(sn * (if ph == 6u32 { 0.35 + st.to_f32() * 0.04 } else { 1.0 }), if sn < 0.4 { 0.9978 } else { 0.9988 }) }
     let oh = drip.song.open_hat(bar, st)
     let hh = drip.song.hat(bar, st)
-    if oh > 0.0 { s.hit_hat(oh, 0.99955) } else if hh > 0.0 { s.hit_hat(hh * 0.8, 0.9975) }
-    let b = drip.song.bass(bar, st)
-    if b != 0u32 {
-        let long = ph == 3u32 || bar == 20 || bar < 0
-        s.hit_bass(b, if bar < 0 { 0.3 } else { 0.85 }, if long { 0.99998 } else { 0.99985 })
+    if oh > 0.0 { s.hit_hat(oh * 0.9, 0.9993) } else if hh > 0.0 { s.hit_hat(hh * 0.75, 0.9968) }
+    let c = drip.song.clank(bar, st)
+    if c > 0.0 {
+        let n = (370.0 * PHASE_PER_HZ).to_u32()
+        s.clank = Fm { ph: 0u32, mod_ph: 0u32, inc: n, target: n, ratio: 2.76, amp: c * 0.3, fall: 0.9984, index: 2.6, index_fall: 0.93, hold: 0u32 }
     }
+    if drip.song.crash(bar, st) {
+        s.crash.amp = 0.55
+        s.crash.fall = 0.99991
+        s.crash.tone.tune(5200.0, 1.4)
+    }
+
+    let b = drip.song.bass(bar, st)
+    if b != 0u32 { s.hit_bass(b, 0.88, if ph == 3u32 || bar == 18 { 0.99995 } else { 0.9994 }) }
     let a = drip.song.arp(bar, st)
     if a != 0u32 {
         s.arp.inc = inc(a)
-        s.arp.amp = if st & 3u32 == 0u32 { 0.34 } else { 0.24 }
-        s.arp.fall = 0.99972
+        s.arp.amp = if st & 3u32 == 0u32 { 0.36 } else { 0.26 }
+        s.arp.fall = 0.9995
         s.arp.env = 1.0
     }
     let g = drip.song.glow(bar, st)
-    if g != 0u32 { s.ring_bell(g, if bar < 0 { 0.16 + 0.04 * (bar + 3).to_f32() } else { 0.2 }) }
+    if g != 0u32 {
+        s.ring_bell(g, if all { 0.13 } else { 0.24 })
+        // Fast lines need short bells.
+        if all { s.bells[(s.bell_next + 2u32) % 3u32].fall = 0.9997 }
+    }
     let h = drip.song.hook(bar, st)
     if h != 0u32 {
         let n = inc(h & 255u32)
         let from = if h >> 16u32 != 0u32 { inc((h & 255u32) + 1) } else { n }
-        s.lead = Fm { ph: s.lead.ph, mod_ph: 0u32, inc: from, target: n, ratio: 1.0, amp: 0.5, fall: 0.99996, index: 2.2, index_fall: 0.994, hold: (h >> 8u32) & 255u32 }
+        let hold = (h >> 8u32) & 255u32
+        s.lead = lead_note(s.lead.ph, from, n, 0.5, 2.4, hold)
+        if ph != 2u32 || bar > 4 { s.second = lead_note(s.second.ph, from / 2 * 3, n / 2 * 3, 0.24, 1.4, hold) }
         s.hits = s.hits | 16u32
     }
-    if s.lead.hold > 0u32 { s.lead.hold -= 1 } else { s.lead.fall = 0.9994 }
+    if s.lead.hold > 0u32 {
+        s.lead.hold -= 1
+        s.second.hold = s.lead.hold
+    } else {
+        s.lead.fall = 0.9992
+        s.second.fall = 0.9992
+    }
+    s.chop = all || ph == 1u32
+    if s.chop && drip.song.gate(st) { s.gate = 1.0 }
     if st == 0u32 {
         match drip.song.chord(bar) {
-            .Some(c) => s.chord(c, if ph == 7u32 { 0.12 } else if ph == 3u32 { 0.10 } else { 0.055 }, if ph == 3u32 || ph == 7u32 { 1.0 } else { 0.45 })
+            .Some(notes) => s.chord(notes, if s.chop { 0.085 } else if ph == 7u32 { 0.12 } else if ph == 0u32 { 0.05 } else { 0.095 }, if ph == 3u32 || ph == 7u32 { 1.0 } else if ph == 4u32 { 0.8 } else { 0.5 })
             .None => { s.pad_to = 0.0 }
         }
         if ph == 5u32 {
             s.pad_amp = 0.0
             s.bass.fall = 0.997
             s.lead.fall = 0.997
+            s.second.fall = 0.997
+            s.arp.fall = 0.997
         }
-        if bar == 20 {
-            s.hit_hat(1.0, 0.99994)
-            s.ring_bell(71u32, 0.5)
-            s.ring_bell(78u32, 0.4)
+        if bar == 16 || bar == 18 {
+            s.ring_bell(71u32, 0.45)
+            s.ring_bell(78u32, 0.35)
         }
     }
 }
@@ -368,13 +426,17 @@ fn Synth.step_song(mut s: Synth) {
 fn Synth.enter(mut s: Synth, mode: u32) needs { drip.Hw } {
     s.mode = mode
     s.step = 0u32
-    s.bar = drip.song.FIRST_BAR + drip.link.get(drip.link.SKIP).to_i32()
+    s.bar = drip.link.get(drip.link.SKIP).to_i32()
+    s.chop = false
+    s.singing = false
     s.left = 0.0
     s.pad_to = 0.0
     s.rise = 0.0
     s.bass.fall = 0.997
     s.lead.fall = 0.997
-    s.delay_len = if mode == drip.link.REQUIEM { 13846u32 } else { 12000u32 }
+    s.second.fall = 0.997
+    // The song's echo is three sixteenths long.
+    s.delay_len = if mode == drip.link.REQUIEM { 9600u32 } else { 12000u32 }
     if mode == drip.link.VESSEL { s.chord([38, 45, 50, 53], 0.05, 0.2) }
     if mode == drip.link.AIR { s.chord([35, 42, 47, 54], 0.03, 0.1) }
 }
@@ -405,7 +467,10 @@ fn Synth.control(mut s: Synth) needs { drip.Hw } {
         s.stepped = true
         if s.mode == drip.link.BEAT {
             s.step_beat(drip.link.get(drip.link.PATTERN))
-            s.left += RATE * 30.0 / std.f32.max(drip.link.get(drip.link.BPM).to_f32(), 40.0)
+            let eighth = RATE * 30.0 / std.f32.max(drip.link.get(drip.link.BPM).to_f32(), 40.0)
+            s.left += eighth
+            // The echo keeps time: a dotted eighth, or a plain one when that would not fit.
+            s.delay_len = (if eighth < 10900.0 { eighth * 1.5 } else { eighth }).to_u32()
         } else if s.mode == drip.link.REQUIEM {
             if s.bar < drip.song.END_BAR { s.step_song() } else { s.pad_to = 0.0 }
             s.left += drip.song.STEP_SAMPLES
@@ -426,7 +491,9 @@ fn Synth.control(mut s: Synth) needs { drip.Hw } {
     let pad = if s.mode == drip.link.VESSEL { 160.0 + 1500.0 * color * color } else { 250.0 + 1700.0 * s.pad_open }
     s.pad_f.tune(pad, 0.8)
     s.duck += (1.0 - s.duck) * 0.018
-    if s.mode == drip.link.REQUIEM && s.bar == 19 { s.rise += 0.00087 } else { s.rise *= 0.9 }
+    let rising = s.mode == drip.link.REQUIEM && (s.bar == 0 || s.bar == 8 || s.bar == 15)
+    s.rise = if rising { std.f32.min(s.rise + (if s.bar == 15 { 0.00125 } else { 0.0009 }), 1.0) } else { s.rise * 0.9 }
+    s.gate = if s.chop { s.gate * 0.945 } else { 1.0 }
     if s.rise > 0.001 { s.rise_f.tune(300.0 + 6500.0 * s.rise * s.rise, 0.35) }
 }
 
@@ -453,6 +520,10 @@ pub fn drip_audio_block(mut s: Synth, mut delay: [f32], mut verb: [f32], mut out
     s.bass.add(mut mix, mut echo, 0.35, 0.0)
     s.arp.add(mut mix, mut echo, 0.0, 0.45)
     s.lead.add(mut mix, mut echo, 0.55, 0.4)
+    s.second.add(mut mix, mut echo, 0.55, 0.3)
+    s.clank.add(mut mix, mut room, 0.6, 0.35)
+    s.tom.add(mut hard, mut room, random(s.seed ^ 313u32), 0.25)
+    s.crash.add(mut mix, mut room, random(s.seed ^ 1717u32), true, 0.3)
     for i in 0..3u64 { s.bells[i].add(mut mix, mut echo, 0.55, 0.6) }
     s.pad(mut mix, mut room)
     if s.rise > 0.001 {
@@ -535,7 +606,7 @@ pub fn drip_audio_block(mut s: Synth, mut delay: [f32], mut verb: [f32], mut out
         }
     }
     let loud = level(s.kick.amp) | (level(s.snare.amp) << 8u32) | (level(s.bass.amp) << 16u32) | (level(peak) << 24u32)
-    drip.link.publish(s.block, s.now_step | (((s.now_bar + 3).to_u32() & 255u32) << 8u32) | (s.hits << 16u32), loud)
+    drip.link.publish(s.block, s.now_step | ((s.now_bar.to_u32() & 255u32) << 8u32) | (s.hits << 16u32), loud)
     s.block += 1
 }
 

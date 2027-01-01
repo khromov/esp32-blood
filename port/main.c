@@ -8,6 +8,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
 #include "esp_partition.h"
+#include "esp_random.h"
 #include "esp_intr_alloc.h"
 #include "esp_private/gdma.h"
 #include "esp_system.h"
@@ -90,8 +91,8 @@ uint32_t hw_i2c_read(uint32_t a, uint32_t r, uint32_t out, uint32_t n) {
 /* ---- the app's memory: internal RAM for what every pixel or sample touches ---- */
 extern const uint8_t assets_start[], assets_end[];
 #define ART BLOOD_TO_WASM(assets_start), (U32)(assets_end - assets_start)
-static uint8_t app[22 * 1024] __attribute__((aligned(16)));
-static uint8_t synth[2048] __attribute__((aligned(16)));
+static uint8_t app[17 * 1024 + 256] __attribute__((aligned(16)));
+static uint8_t synth[1024] __attribute__((aligned(16)));
 static DRAM_ATTR uint16_t lut[4096] __attribute__((aligned(16)));
 static DRAM_ATTR uint8_t ink[2][368 * 16] __attribute__((aligned(16)));
 static float *verb, *delay_line; /* PSRAM: read and written in order, so the cache hides it */
@@ -99,9 +100,10 @@ static float *verb, *delay_line; /* PSRAM: read and written in order, so the cac
 /* ---- the baked rays, read straight from their flash partition, and the sky they end in ---- */
 static const uint32_t *rays;
 static uint32_t rays_words;
-static uint8_t *sky; /* 32 KB of internal RAM, only while the show runs: the radios need it otherwise */
+/* Set aside for good. It used to be allocated when the show began, and after a wireless scan there was no room left. */
+static DRAM_ATTR uint8_t sky[32768] __attribute__((aligned(16)));
 #define RAYS BLOOD_TO_WASM(rays), rays_words
-#define SKY BLOOD_TO_WASM(sky ? sky : ink[0]), (sky ? 32768u : 0u)
+#define SKY BLOOD_TO_WASM(sky), sizeof sky
 static void rays_begin(void) {
   const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "rays");
   esp_partition_mmap_handle_t h;
@@ -297,8 +299,6 @@ static void step(float dt, uint32_t fps, uint32_t dropped) {
     drip_hear(in, BLOOD_TO_WASM(app), BLOOD_TO_WASM(pcm), 512);
   }
   const uint32_t wants = drip_update(in, BLOOD_TO_WASM(app), BLOOD_TO_WASM(&i), BLOOD_TO_WASM(lut), 4096, RAYS, SKY);
-  if ((wants & 4) && !sky) sky = heap_caps_malloc(32768, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (!(wants & 4) && sky) heap_caps_free(sky), sky = NULL;
   mic_on = wants & 1, air_wanted = wants & 2;
 }
 
@@ -387,7 +387,7 @@ static void console_task(void *arg) {
     line[n] = 0, n = 0;
     int a, b, ms = 60;
     if (sscanf(line, "scene %d", &a) == 1) hw_page[75] = 0, want_scene = a;
-    else if (sscanf(line, "bar %d", &a) == 1) hw_page[75] = a + 3, want_scene = 4; /* the show from bar A (-3 to 21) */
+    else if (sscanf(line, "bar %d", &a) == 1) hw_page[75] = a, want_scene = 4; /* the show from bar A (0 to 18) */
     else if (sscanf(line, "tap %d %d %d", &a, &b, &ms) >= 2) fake_touch = 0x80000000u | a << 16 | b, fake_until = hw_micros() + ms * 1000, fake_on = true;
     else if (!strcmp(line, "boot")) fake_boot = 12;
     else if (!strcmp(line, "bench")) want_bench = true;
@@ -443,6 +443,7 @@ void app_main(void) {
   if (drip_app_size(&at[0]) > sizeof app || drip_audio_size(&at[0]) > sizeof synth) blood_trap("app or synth outgrew its memory", drip_app_size(&at[0]), drip_audio_size(&at[0]));
   delay_line = heap_caps_calloc(16384, sizeof(float), MALLOC_CAP_SPIRAM);
   verb = heap_caps_calloc(8192, sizeof(float), MALLOC_CAP_SPIRAM);
+  hw_page[77] = esp_random();
   drip_audio_start(&at[0], BLOOD_TO_WASM(synth));
   i2c_master_bus_config_t bc = {.i2c_port = 0, .sda_io_num = 15, .scl_io_num = 14, .clk_source = I2C_CLK_SRC_DEFAULT,
                                 .glitch_ignore_cnt = 7, .flags.enable_internal_pullup = 1};
