@@ -1,5 +1,5 @@
 """Drives the board over USB: one connection, short waits.
-usage: board.py PORT STEP...   a step is a console command ("scene 1", "tap 40 40 1500"), "wait S", "stats" (the next
+usage: board.py PORT STEP...   a step is a console command ("scene 1", "tap 40 40 1500"), "wait S", "until TEXT" (at most a minute), "stats" (the next
 report line), "png FILE" (a screenshot of what is being drawn) or "lit PERCENT" (fails when less of the screen shows anything:
 a frame rate says nothing about whether there is a picture)."""
 import os, re, select, struct, sys, time, tty, zlib
@@ -46,6 +46,10 @@ for step in sys.argv[2:]:
     buf = b""
     if step.startswith("wait "):
         pump(lambda b: False, float(step[5:]))
+    elif step.startswith("until "):
+        if not pump(lambda b: step[6:].encode() in b, 60):
+            show(buf)
+            sys.exit(f"no {step[6:]} in a minute")
     elif step == "stats":
         pump(lambda b: b.count(b"fps ") >= 2 and b.rstrip(b"\r").endswith(b"\n"), 5)
         lines = [l for l in buf.decode(errors="replace").splitlines() if l.startswith("fps")]

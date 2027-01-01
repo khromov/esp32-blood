@@ -1,0 +1,15 @@
+/// The functions that the chip's vector unit takes over (PIE in tools/wasm2c.py), each open to the outside. Nothing calls
+/// these. They keep the argument lists whole: what LLVM can prove about a function that only Blood calls, it leaves out (a
+/// length that is always 64), and a kernel in C has to know what it gets.
+namespace drip.kernels
+
+@export("drip_keep_screen_row")
+pub fn drip_keep_screen_row(mut span: [u8], x: u32, low: u32, high: u32, from: i32, step: i32, v: u32) { drip.gfx.screen_row(mut span, x, low, high, from, step, v) }
+@export("drip_keep_grain_row")
+pub fn drip_keep_grain_row(mut to: [u8], grain: [u8], x: u32, fg: u32) { drip.gfx.grain_row(mut to, grain, x, fg) }
+@export("drip_keep_mix_rows")
+pub fn drip_keep_mix_rows(mut ink: [u8], at: u32, art: [u8], from: u32, stride: u32, n: u32, rows: u32, fg: u32, grain: u32, y: u32) { drip.gfx.mix_rows(mut ink, at, art, from, stride, n, rows, fg, grain, y) }
+@export("drip_keep_sprite_rows")
+pub fn drip_keep_sprite_rows(mut ink: [u8], at: u32, art: [u8], from: u32, stride: u32, n: u32, rows: u32) { drip.gfx.sprite_rows(mut ink, at, art, from, stride, n, rows) }
+@export("drip_keep_spread")
+pub fn drip_keep_spread(a: [u8], b: [u8], mut to: [u8], part: u32) { drip.trace.spread(a, b, mut to, part) }

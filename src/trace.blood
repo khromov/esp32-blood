@@ -136,9 +136,10 @@ pub fn Scene.draw(s: Scene, mut ink: [u8], top: i32) {
 }
 
 /// A row of pixels, `part` quarters of the way from ray row `a` to `b`, doubled across with the average in between.
-/// Works on four pixels at a time: two to a half-word lane.
+/// Works on four pixels at a time: two to a half-word lane. On the chip `pie_spread` (port/pie.h) does this.
+@inline(never)
 @overflow(wrap)
-fn spread(a: [u8], b: [u8], mut to: [u8], part: u32) {
+pub fn spread(a: [u8], b: [u8], mut to: [u8], part: u32) {
     let p: [u8] = a[0..184]
     let q: [u8] = b[0..184]
     let last: u32 = 0

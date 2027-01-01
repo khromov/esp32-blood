@@ -65,3 +65,4 @@ static inline __attribute__((always_inline)) U32 trunc_u(F32 x) { U32 r; if (!(x
 #define I32_TRUNC_SAT_U_F32(x) trunc_u(x)
 
 #include "port.h"
+#include "pie.h"

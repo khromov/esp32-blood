@@ -2,7 +2,8 @@
 
 A ray-traced demo and a drum machine for the
 [Waveshare ESP32-S3-Touch-AMOLED-1.8](https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-1.8), written in
-[Blood](https://blood-lang.org/): drivers, graphics, synth and ray tracer. Runs at the panel's full 59 fps.
+[Blood](https://blood-lang.org/): drivers, graphics, synth and ray tracer. Runs at the panel's full 59 fps,
+with the chip's 128-bit vector instructions doing the pixels (`port/pie.h`).
 
 ![The show, captured from the board](docs/img/show-on-the-board.png)
 
@@ -19,6 +20,8 @@ tools/setup.sh
 make flash-rays   # bakes the ray-traced shots, once
 make flash
 ```
+
+`make test-pie` checks the vector code against the Blood it stands for, on the board.
 
 No board? `node sim/sim.mjs out.png --scene 4 --bar 12 --at 1,2` renders the same code on your computer.
 

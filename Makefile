@@ -20,19 +20,22 @@ $(B)/drip.wasm: $(BLOOD_SRC) src/art.blood tools/wasm-ld.sh Makefile
 	  --target wasm32-unknown-unknown --opt 2 --wasm-stack-size 4608 -o $@
 $(B)/blood/blood.c: $(B)/drip.wasm tools/wasm2c.py
 	python3 tools/wasm2c.py .tools/w2c2/build/w2c2 $< $(B)/blood
-$(B)/blood.o: $(B)/blood/blood.c port/port.h port/w2c2_base.h
+$(B)/blood.o: $(B)/blood/blood.c port/port.h port/w2c2_base.h port/pie.h
 	$(CC) $(CFLAGS) $(FAST) -c $< -o $@
 $(B)/%.o: port/%.c $(B)/blood/blood.c port/port.h
 	$(CC) $(CFLAGS) -O2 -c $< -o $@
 $(B)/assets.o: $(B)/assets.bin
 	printf '.section .rodata.assets,"a"\n.balign 64\n.global assets_start\nassets_start:\n.incbin "%s"\n.global assets_end\nassets_end:\n' $< > $(B)/assets.S
 	$(CC) -c $(B)/assets.S -o $@
-$(B)/drip.elf: $(B)/main.o $(B)/air.o $(B)/blood.o $(B)/assets.o
+define LINK
 	sed -E 's/-u _Z[0-9]+(setupv|loopv)//g' $(IDF)/flags/ld_flags > $(B)/ld_flags
-	$(CC) -L$(IDF)/lib -L$(IDF)/ld -L$(IDF)/$(VAR) @$(B)/ld_flags @$(IDF)/flags/ld_scripts -Wl,-Map=$(B)/drip.map \
-	  -Wl,--start-group $^ @$(IDF)/flags/ld_libs -Wl,--end-group -o $@
+	$(CC) -L$(IDF)/lib -L$(IDF)/ld -L$(IDF)/$(VAR) @$(B)/ld_flags @$(IDF)/flags/ld_scripts -Wl,-Map=$(@:elf=map) \
+	  -Wl,--start-group $(filter %.o,$^) @$(IDF)/flags/ld_libs -Wl,--end-group -o $@
 	$(CC:gcc=size) $@
-$(B)/drip.bin: $(B)/drip.elf
+endef
+$(B)/drip.elf: $(B)/main.o $(B)/air.o $(B)/blood.o $(B)/assets.o
+	$(LINK)
+$(B)/%.bin: $(B)/%.elf
 	esptool --chip esp32s3 elf2image --flash-mode dio --flash-freq 80m --flash-size 16MB --elf-sha256-offset 0xb0 -o $@ $< >/dev/null
 
 BOOT := $(IDF)/bin/bootloader_qio_80m.elf
@@ -43,9 +46,16 @@ $(B)/part.bin: port/partitions.csv
 flash: $(B)/drip.bin $(B)/boot.bin $(B)/part.bin
 	esptool --chip esp32s3 --port $(PORT) --baud 921600 write-flash 0x0 $(B)/boot.bin 0x8000 $(B)/part.bin 0x10000 $(B)/drip.bin
 	@cmp -s $(B)/rays.bin $(B)/rays.flashed || echo 'NOTE: the baked rays changed since they were last written: run make flash-rays'
+# Every vector kernel against its Blood code, on the board. It takes the firmware's place: make flash brings that back.
+$(B)/pie_test.elf: $(B)/pie_test.o $(B)/blood.o
+	$(LINK)
+$(B)/pie_test.o: port/pie.h
+test-pie: $(B)/pie_test.bin $(B)/boot.bin $(B)/part.bin
+	esptool --chip esp32s3 --port $(PORT) --baud 921600 write-flash 0x0 $(B)/boot.bin 0x8000 $(B)/part.bin 0x10000 $<
+	python3 tools/board.py $(PORT) "until DONE"
 clean:
 	rm -rf $(B)
-.PHONY: all flash clean
+.PHONY: all flash test-pie clean
 .SECONDARY:
 $(B)/assets.bin: tools/assets.py
 	uv run tools/assets.py
