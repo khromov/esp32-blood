@@ -244,7 +244,7 @@ fn Show.pour(mut s: Show, ax: f32, dt: f32) {
 const CAPTION: [[u8; 16]; 19] = [
     b"                ", b"SIMD ACCELERATED", b"MEMORY-SAFE     ", b"RAY-TRACED LIVE ", b"BOUNCE BY BOUNCE",
     b"NO GPU          ", b"NO FRAMEBUFFER  ", b"                ", b"TYPED EFFECTS   ", b"128-BIT VECTORS ",
-    b"16 PIXELS A STEP", b"TILT IT         ", b"2 X 240 MHZ     ", b"STILL 59 FPS    ", b"                ",
+    b"16 PIXELS A STEP", b"TILT IT         ", b"2 X 240 MHZ     ", b"STILL 60 FPS    ", b"                ",
     b"                ", b"                ", b"                ", b"                "]
 const CAPTION_LEN: [u32; 19] = [0, 16, 11, 15, 16, 6, 14, 0, 13, 15, 16, 7, 11, 12, 0, 0, 0, 0, 0]
 

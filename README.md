@@ -2,7 +2,7 @@
 
 A ray-traced demo and a drum machine for the
 [Waveshare ESP32-S3-Touch-AMOLED-1.8](https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-1.8), written in
-[Blood](https://blood-lang.org/): drivers, graphics, synth and ray tracer. Runs at the panel's full 59 fps,
+[Blood](https://blood-lang.org/): drivers, graphics, synth and ray tracer. Runs at the panel's full 60 fps,
 with the chip's 128-bit vector instructions doing the pixels (`port/pie.h`).
 
 ![The show, captured from the board](docs/img/show-on-the-board.png)
