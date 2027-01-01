@@ -174,7 +174,7 @@ pub fn Show.update(mut s: Show, h: drip.link.Heard, f: drip.Finger, ax: f32, ay:
         } else {
             let key = s.lamps.key
             let rim = s.lamps.rim
-            s.scene.move_on(dt, key, rim, ax, (bar - 3).to_u32())
+            s.scene.move_on(dt, key, rim, ax)
         }
     }
     // The kick is felt: everything drops a few pixels and comes back.

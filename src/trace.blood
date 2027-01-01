@@ -30,9 +30,9 @@ pub struct Scene {
     rz: f32
     lamp: f32
     glow: f32
-    turn: f32
     time: f32
-    field: i32          // which rows this frame traces: even or odd
+    flown_x: f32        // how far the floor has gone by, 0 to 2
+    flown_z: f32
 }
 
 /// 1 / sqrt(x) within 0.1%: a good guess from the float's own bits, then one step of Newton.
@@ -58,33 +58,35 @@ fn over(x: f32) -> f32 {
     }
 }
 
-/// Where the camera is in each bar: how high, how far it has jumped round, and which way it flies.
-const HEIGHT: [f32; 4] = [1.6, 2.6, 1.05, 2.0]
-const JUMP: [f32; 4] = [0.0, 2.3, 4.4, 1.2]
-const WAY: [f32; 4] = [1.0, -1.0, 1.0, -1.0]
+/// Squares a second: two to a beat of the song, so the floor lies the same way on every beat.
+const SPEED: f32 = 5.0
+const AWAY: f32 = 7.5
 
-/// `beat` is the kick, 1 falling to 0; `lean` the board's tilt; `view` one of four cameras.
-pub fn Scene.move_on(mut s: Scene, dt: f32, beat: f32, snare: f32, lean: f32, view: u32) {
+/// Keeps a distance flown inside one repeat of the floor, two squares.
+fn repeat(x: f32) -> f32 { if x >= 2.0 { x - 2.0 } else if x < 0.0 { x + 2.0 } else { x } }
+
+/// One flight, always forward: the balls come along and the floor goes by. `lean`, the board's tilt, steers. `beat` is
+/// the kick, 1 falling to 0: it moves the light and the big ball, never the camera.
+pub fn Scene.move_on(mut s: Scene, dt: f32, beat: f32, snare: f32, lean: f32) {
     s.time += dt
-    s.field = 1 - s.field
-    s.turn += dt * (0.8 + beat * 2.4) * WAY[view & 3u32]
     let t = s.time
-    let c = std.f32.cos(s.turn + JUMP[view & 3u32] + lean * 0.9)
-    let n = std.f32.sin(s.turn + JUMP[view & 3u32] + lean * 0.9)
-    let away = 7.5 - beat * 0.35
-    s.ex = n * away
-    s.ey = HEIGHT[view & 3u32] + 0.2 * std.f32.sin(t * 1.9)
-    s.ez = -c * away
+    let c = std.f32.cos(lean * 0.9)
+    let n = -std.f32.sin(lean * 0.9)
+    s.flown_x = repeat(s.flown_x - n * SPEED * dt)
+    s.flown_z = repeat(s.flown_z + c * SPEED * dt)
+    s.ex = n * AWAY
+    s.ey = 1.75 + 0.55 * std.f32.sin(t * 0.98)
+    s.ez = -c * AWAY
     // Look at a point a little above the floor.
     let dy = 1.05 - s.ey
-    let k = 1.0 / (away * away + dy * dy).sqrt()
+    let k = 1.0 / (AWAY * AWAY + dy * dy).sqrt()
     s.fx = -s.ex * k
     s.fy = dy * k
     s.fz = -s.ez * k
     s.rx = c
     s.rz = n
     s.ux = -n * -s.fy
-    s.uy = away * k
+    s.uy = AWAY * k
     s.uz = c * -s.fy
     s.lamp = 70.0 + beat * 57.0
     s.glow = snare
@@ -110,27 +112,26 @@ pub fn Scene.move_on(mut s: Scene, dt: f32, beat: f32, snare: f32, lean: f32, vi
 
 fn Scene.depth(s: Scene, i: u64) -> f32 { (s.balls[i].x - s.ex) * s.fx + (s.balls[i].y - s.ey) * s.fy + (s.balls[i].z - s.ez) * s.fz }
 
-/// One strip. Every frame traces every other row, even and odd in turn, and fills in between: at 59 frames a second
-/// the eye adds the two halves up. Five rows of rays make sixteen rows of pixels.
+/// One strip: eight rows of rays make sixteen rows of pixels, each second one half way between two.
 @overflow(wrap)
 pub fn Scene.draw(s: Scene, mut ink: [u8], top: i32) {
     if ink.len() != 5888 { return }
-    let rays: [u8; 1104] = [0; 1104]
-    let odd = s.field & 1
+    let rays: [u8; 1472] = [0; 1472]
     let r: i32 = 0
     let seen: i32 = 0
-    while r < 5 {
+    while r < 8 {
         let a = (r * COLS).to_u64()
-        if s.row(mut rays[a..a + 184], (top >> 1i32) + r * 2 - odd) { seen = seen | (1 << r) }
+        if s.row(mut rays[a..a + 184], (top >> 1i32) + r) { seen = seen | (1 << r) }
         r += 1
     }
     let y: i32 = 0
     while y < 16 {
-        // On odd frames the last line would need a sixth row for a quarter step: it takes the fifth as it is.
-        let q = drip.gfx.imin(y + odd * 2, 16)
-        let a = ((q >> 2i32) * COLS).to_u64()
+        // The last line would need the next strip's first row: it takes the eighth as it is.
+        let q = y >> 1i32
+        let a = (q * COLS).to_u64()
+        let b = (drip.gfx.imin(q + 1, 7) * COLS).to_u64()
         let to = (y * 368).to_u64()
-        if (seen >> (q >> 2i32)) & 3 != 0 { spread(rays[a..a + 184], rays[a + 184..a + 368], mut ink[to..to + 368], (q & 3).to_u32()) }
+        if (seen >> q) & 3 != 0 { spread(rays[a..a + 184], rays[b..b + 184], mut ink[to..to + 368], ((y & 1) * 2).to_u32()) }
         y += 1
     }
 }
@@ -199,19 +200,21 @@ fn Scene.row(s: Scene, mut to: [u8], y: i32) -> bool {
     any
 }
 
-/// The floor: squares of wine and black, fading with distance.
+/// The floor: squares of wine and black, fading with distance. Where a square gets less than four rows of rays, the two
+/// colours run together: otherwise the far floor would flicker as it flies by.
 @overflow(wrap)
 fn Scene.ground(s: Scene, mut to: [u8], dx: f32, dy: f32, dz: f32) {
     let t = s.ey * over(-dy)
     let far = t * LENS
     if far > 40.0 { return }
     let shade = (50.0 / (1.0 + far * far * 0.012)).to_u32()
-    let x = ((s.ex + t * (dx - s.rx * 92.0)) * 65536.0).to_i32()
-    let z = ((s.ez + t * (dz - s.rz * 92.0)) * 65536.0).to_i32()
+    let x = ((s.ex + s.flown_x + t * (dx - s.rx * 92.0)) * 65536.0).to_i32()
+    let z = ((s.ez + s.flown_z + t * (dz - s.rz * 92.0)) * 65536.0).to_i32()
     let sx = (t * s.rx * 65536.0).to_i32()
     let sz = (t * s.rz * 65536.0).to_i32()
-    let dark = (shade / 6).to_u8()
-    let light = shade.to_u8()
+    let haze = std.f32.clamp((4.0 - s.ey * LENS * over(far * far)) * 0.33, 0.0, 1.0)
+    let dark = (shade.to_f32() * (0.17 + 0.4 * haze)).to_u8()
+    let light = (shade.to_f32() * (1.0 - 0.43 * haze)).to_u8()
     for p in mut to {
         p = if (x ^ z) & 0x1_0000 == 0 { dark } else { light }
         x += sx
@@ -327,8 +330,8 @@ fn Scene.seen(s: Scene, px: f32, py: f32, pz: f32, mx: f32, my: f32, mz: f32) ->
     if found >= 0.0 { return 24.0 + 170.0 * found * found }
     if my < -0.02 {
         let t = py * over(-my)
-        let x = ((px + mx * t) * 256.0).to_i32()
-        let z = ((pz + mz * t) * 256.0).to_i32()
+        let x = ((px + s.flown_x + mx * t) * 256.0).to_i32()
+        let z = ((pz + s.flown_z + mz * t) * 256.0).to_i32()
         return if (x ^ z) & 256 == 0 { 8.0 } else { 90.0 * over(1.0 + t * t * 0.03) }
     }
     s.above(mx, my, mz)
