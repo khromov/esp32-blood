@@ -239,22 +239,27 @@ static void wait_until(uint32_t t) {
   }
 }
 
-/* A frame is 28 strips. Both cores take the next undrawn strip, draw it into a buffer of their own, and send in order. */
+/* A frame is 28 strips. Both cores take the next undrawn strip, draw it into its buffer, and send in order.
+   Strip s has buffer s % 4, and only a core that holds a free buffer may take a strip. Strips go out in order, so the
+   buffers come free in order, and the one a new strip gets is always the one that came free. (Buffers used to be handed
+   out on their own count: when the cores took strip and buffer in a different order, one was drawn over while it was
+   still on its way to the panel. It showed as a line of the next frame's top at the bottom of the screen.) */
+_Static_assert(STRIPS % STRIP_COUNT == 0, "a frame has to start with the first buffer");
 static struct {
   volatile uint32_t next, turn;
   uint32_t start, period, t;
 } job;
 static SemaphoreHandle_t turn_changed[2];
-static volatile uint32_t slot_next;
 static uint32_t busy_us[2];
 
 static void draw_strips(int core, BloodInstance *in) {
   for (;;) {
-    const uint32_t s = __atomic_fetch_add(&job.next, 1, __ATOMIC_RELAXED);
-    if (s >= STRIPS) return;
+    if (__atomic_load_n(&job.next, __ATOMIC_RELAXED) >= STRIPS) return;
     while (xSemaphoreTake(strips_free, pdMS_TO_TICKS(4)) != pdTRUE)
       if (drip_panel_rescue(in)) xSemaphoreGive(strips_free);
-    const uint32_t b = __atomic_fetch_add(&slot_next, 1, __ATOMIC_RELAXED) % STRIP_COUNT;
+    const uint32_t s = __atomic_fetch_add(&job.next, 1, __ATOMIC_RELAXED);
+    if (s >= STRIPS) { xSemaphoreGive(strips_free); return; }
+    const uint32_t b = s % STRIP_COUNT;
     const uint32_t t0 = hw_micros();
     drip_draw(in, BLOOD_TO_WASM(app), s * 16, BLOOD_TO_WASM(ink[core]), sizeof ink[core], ART, RAYS, SKY);
     drip_dither(in, BLOOD_TO_WASM(ink[core]), sizeof ink[core] / 4, BLOOD_TO_WASM(lut), 4096, BLOOD_TO_WASM(hw_strips[b]), STRIP_BYTES / 4);
@@ -335,7 +340,7 @@ static void frame_task(void *arg) {
         const uint32_t c0 = esp_cpu_get_cycle_count();
         for (int s = 0; s < STRIPS; s++)
           if (k < 8) drip_bench(in, BLOOD_TO_WASM(app), k, s * 16, BLOOD_TO_WASM(ink[1]), sizeof ink[1], ART);
-          else drip_dither(in, BLOOD_TO_WASM(ink[1]), sizeof ink[1] / 4, BLOOD_TO_WASM(lut), 4096, BLOOD_TO_WASM(hw_strips[slot_next % STRIP_COUNT]), STRIP_BYTES / 4);
+          else drip_dither(in, BLOOD_TO_WASM(ink[1]), sizeof ink[1] / 4, BLOOD_TO_WASM(lut), 4096, BLOOD_TO_WASM(hw_strips[0]), STRIP_BYTES / 4);
         const uint32_t c = esp_cpu_get_cycle_count() - c0;
         printf("bench %-8s %6u us  %2u.%u cycles/px\n", name[k], (unsigned)c / 240, (unsigned)(c / 164864), (unsigned)(c * 10ull / 164864 % 10));
       }
