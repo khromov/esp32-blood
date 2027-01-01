@@ -178,7 +178,7 @@ pub fn Show.update(mut s: Show, h: drip.link.Heard, f: drip.Finger, ax: f32, ay:
         }
     }
     // The kick is felt: everything drops a few pixels and comes back.
-    s.shift = (s.lamps.key * s.lamps.key * 7.0).to_i32()
+    s.shift = (s.lamps.key * s.lamps.key * 7.0).to_i32() + (if p == 7u32 { LOW } else { 0 })
 
     if p == 6u32 { s.cracks = std.f32.min(s.cracks + dt * 0.66, 1.0) }
     if p == 7u32 {
@@ -266,7 +266,7 @@ pub fn Show.draw(s: Show, mut ink: [u8], top: i32, tables: [u32], art: [u8], pac
                 let t: [u8] = CHANT[from..from + CHANT_LEN[i].to_u64()]
                 let w = drip.gfx.headline_width(t.len())
                 let fresh = i + 1 == s.slam && s.slam_age < 0.1
-                drip.gfx.headline(mut ink, top, 184 - w / 2 + (if i & 1u32 == 0u32 { -8 } else { 8 }), 4 + i.to_i32() * 45, art, t, if fresh { drip.gfx.BONE } else { drip.gfx.RED }, i + 11)
+                drip.gfx.headline(mut ink, top, 184 - w / 2 + (if i & 1u32 == 0u32 { -8 } else { 8 }), 4 + LOW + i.to_i32() * 45, art, t, if fresh { drip.gfx.BONE } else { drip.gfx.RED }, i + 11)
             }
         }
     }
@@ -275,6 +275,8 @@ pub fn Show.draw(s: Show, mut ink: [u8], top: i32, tables: [u32], art: [u8], pac
     if left > 0 { drip.gfx.wash(mut ink, top, tables, drip.gfx.BONE, left) }
 }
 
+/// How far down the last screen sits, headlines and all: as much dark above it as below.
+const LOW: i32 = 20
 const CHANT: [u8; 36] = b"NO-GC       ZERO-UNSAFE PROVED-SAFE "
 const CHANT_LEN: [u32; 3] = [5, 11, 11]
 const RAYS: [[i8; 2]; 12] = [[127, 8], [112, 60], [70, 106], [12, 126], [-40, 120], [-90, 90], [-120, 40], [-126, -14], [-96, -82], [-30, -123], [44, -119], [104, -72]]
