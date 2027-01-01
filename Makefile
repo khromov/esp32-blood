@@ -11,7 +11,9 @@ B := build
 BLOOD_SRC := $(wildcard src/*.blood) package.blood
 CFLAGS := @$(IDF)/flags/c_flags @$(IDF)/flags/defines -iprefix $(IDF)/include/ @$(IDF)/flags/includes \
           -I$(IDF)/$(VAR)/include -Iport -I$(B)/blood -I.tools/w2c2/w2c2 -w
-FAST  := -O2 -mno-strict-align -fno-jump-tables -DW2C2_ALLOW_FP_CONTRACTION=1 -ffp-contract=fast -fno-math-errno -fno-trapping-math -funsafe-math-optimizations
+# Never -funsafe-math-optimizations or -ffast-math: they cancel the rounding that Blood's sine and cosine are built on, and
+# leave them only -1, 0 and 1. `make test-pie` looks.
+FAST  := -O2 -mno-strict-align -fno-jump-tables -DW2C2_ALLOW_FP_CONTRACTION=1 -ffp-contract=fast -fno-math-errno -fno-trapping-math
 
 all: $(B)/drip.bin
 $(B)/drip.wasm: $(BLOOD_SRC) src/art.blood tools/wasm-ld.sh Makefile

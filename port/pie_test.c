@@ -1,9 +1,11 @@
-/* Every vector kernel in pie.h against the Blood code it stands for, on random input. `make test-pie` runs it on the board
+/* Every vector kernel in pie.h against the Blood code it stands for, on random input; and sine and cosine against the C
+   library's. `make test-pie` runs it on the board
    in place of the firmware: 0 wrong on each line. `make flash` brings the firmware back. */
 #define PIE_TEST
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include "blood_exports.h"
 #include "esp_task_wdt.h"
 
@@ -28,7 +30,7 @@ static uint32_t seed = 1;
 static uint32_t rnd(void) { seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5; return seed; }
 static void noise(void *p, int n) { for (uint8_t *b = p; n--;) *b++ = rnd() >> 11; }
 static int bad;
-static void check(const char *name, int rounds, int wrong, int taken) { printf("%-11s %6d rounds, %6d on the vector unit, %d wrong\n", name, rounds, taken, wrong), bad += wrong; }
+static void check(const char *name, int rounds, int wrong, int taken) { printf("%-12s %6d rounds, %6d on the vector unit, %d wrong\n", name, rounds, taken, wrong), bad += wrong; }
 
 static uint8_t ink[5888 + 32] __attribute__((aligned(16))), out[2][11776 + 32] __attribute__((aligned(16)));
 static uint16_t lut[4096 + 16] __attribute__((aligned(16)));
@@ -174,11 +176,19 @@ static void spread(void) {
   check("spread", 4000, wrong, taken);
 }
 
+/* Blood's sine and cosine as this C compiler built them, in millionths. */
+static void trig(void) {
+  int wrong = 0, rounds = 0;
+  for (float x = -60; x < 60; x += 0.0017f, rounds++)
+    wrong += fabsf(drip_keep_sin(&in, x) - sinf(x)) > 1e-6f || fabsf(drip_keep_cos(&in, x) - cosf(x)) > 1e-6f;
+  check("sine, cosine", rounds, wrong, 0);
+}
+
 void app_main(void) {
   esp_task_wdt_deinit();
   vTaskDelay(pdMS_TO_TICKS(1500)); /* for USB to come up */
   blood_instantiate(&in, NULL);
-  memory(), dither(), screen_row(), grain_row(), spread(), rows_of("mix_rows", 20000, false), rows_of("sprite_rows", 20000, true), mix_all();
+  trig(), memory(), dither(), screen_row(), grain_row(), spread(), rows_of("mix_rows", 20000, false), rows_of("sprite_rows", 20000, true), mix_all();
   printf("%s\nDONE\n", bad ? "FAILED" : "all the same");
   fflush(stdout), vTaskDelay(pdMS_TO_TICKS(500));
 }

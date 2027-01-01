@@ -13,3 +13,10 @@ pub fn drip_keep_mix_rows(mut ink: [u8], at: u32, art: [u8], from: u32, stride: 
 pub fn drip_keep_sprite_rows(mut ink: [u8], at: u32, art: [u8], from: u32, stride: u32, n: u32, rows: u32) { drip.gfx.sprite_rows(mut ink, at, art, from, stride, n, rows) }
 @export("drip_keep_spread")
 pub fn drip_keep_spread(a: [u8], b: [u8], mut to: [u8], part: u32) { drip.trace.spread(a, b, mut to, part) }
+
+/// Not a kernel: for the test on the board, which compares them with the C library's. A C compiler that is allowed to
+/// reorder floating point breaks them.
+@export("drip_keep_sin")
+pub fn drip_keep_sin(x: f32) -> f32 { std.f32.sin(x) }
+@export("drip_keep_cos")
+pub fn drip_keep_cos(x: f32) -> f32 { std.f32.cos(x) }
