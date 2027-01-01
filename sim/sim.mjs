@@ -22,15 +22,13 @@ const env = Object.fromEntries(WebAssembly.Module.imports(mod).map((i) => [i.nam
 const { exports: x } = new WebAssembly.Instance(mod, { env });
 mem = x.memory;
 let top = mem.buffer.byteLength;
-const pack = fs.existsSync(new URL('../build/rays.bin', import.meta.url)) ? fs.readFileSync(new URL('../build/rays.bin', import.meta.url)) : Buffer.alloc(0);
-mem.grow(64 + Math.ceil(pack.length / 65536));
+mem.grow(64);
 const room = (n) => { const p = top; top += (n + 63) & ~63; return p; };
 const assets = fs.readFileSync(new URL("../build/assets.bin", import.meta.url));
 const art = room(assets.length); new Uint8Array(mem.buffer).set(assets, art);
 const app = room(x.drip_app_size()), lut = room(8192), ink = room(5888), strip = room(11776), input = room(64);
 const f32 = (p, n) => new Float32Array(mem.buffer, p, n), u32 = (p, n) => new Uint32Array(mem.buffer, p, n);
-const rays = room(pack.length); new Uint8Array(mem.buffer).set(pack, rays);
-const sky = room(32768), PACK = [rays, pack.length >> 2]; const SKY = [sky, 32768];
+const sky = room(16384), SKY = [sky, 16384];
 const sound = x.drip_audio_size ? { s: room(x.drip_audio_size()), delay: room(65536), verb: room(32768), pcm: room(128) } : null;
 const mic = room(1024 * 2), nets = room(64 * 48);
 page[77] = Number(arg("seed", 1));
@@ -42,7 +40,7 @@ if (scene) x.drip_goto?.(app, scene);
 function draw() {
   const px = new Uint8Array(W * H * 3);
   for (let y = 0; y < H; y += 16) {
-    x.drip_draw(app, y, ink, 5888, art, assets.length, ...PACK, ...SKY);
+    x.drip_draw(app, y, ink, 5888, art, assets.length, ...SKY);
     x.drip_dither(ink, 1472, lut, 4096, strip, 2944);
     const s = new Uint8Array(mem.buffer, strip, 11776);
     for (let i = 0; i < W * 16; i++) {
@@ -88,7 +86,7 @@ for (let n = 0; now <= Math.max(...at) + FRAME; n++, now += FRAME) {
   f32(input, 1)[0] = FRAME; u32(input, 9)[1] = word;
   f32(input, 5)[2] = tilt[0] * (tilt.length > 2 ? Math.sin(now * tilt[2]) : 1); f32(input, 5)[3] = tilt[1]; f32(input, 5)[4] = 0;
   u32(input, 9)[5] = names.length; u32(input, 9)[6] = 1; u32(input, 9)[7] = boots.some((t) => now >= t && now < t + 0.1) ? 1 : 0;
-  x.drip_update(app, input, lut, 4096, ...PACK, ...SKY);
+  x.drip_update(app, input, lut, 4096, ...SKY);
   if (shots.length < at.length && now >= at[shots.length]) shots.push(draw());
 }
 const c = Math.min(cols, shots.length), rows = Math.ceil(shots.length / c), gap = 8, SW = c * (W + gap) - gap, SH = rows * (H + gap) - gap;

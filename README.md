@@ -17,7 +17,6 @@ Needs Blood 0.0.29 and:
 brew install arduino-cli lld cmake esptool uv node
 arduino-cli core install esp32:esp32@3.3.11   # for its compiler and ESP-IDF libraries
 tools/setup.sh
-make flash-rays   # bakes the ray-traced shots, once
 make flash
 ```
 

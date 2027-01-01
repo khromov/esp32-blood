@@ -1,0 +1,832 @@
+/// A ray tracer for turned shapes: anything a lathe can make with one smooth cut. Cones, barrels, balls and flared walls
+/// are all the same equation, |q|^2 - m^2 = c0 + c1 m + c2 m^2, with m the height along the axis, so one quadratic finds
+/// where a ray lands on any of them. The drop, the frozen blood and the crown are built from these, every frame.
+///
+/// The light is `drip.sky`: lamps that belong to the drums. A ray that lands takes the surface's own dark red
+/// and, by the angle, what the sky shows in the mirrored direction. Following a ray is dear and looking up the sky is
+/// cheap, so the two are apart: where the mirrored rays point is worked out in a few places across a shape, and followed in
+/// straight lines between; outlines are exact in every row, and the sky is looked up for every pixel, so lamps keep their
+/// edges. The places are equal steps of the angle a surface turns through, so they crowd where it turns away.
+/// Small balls go further: they look alike, so one is traced for all of them. Every second row is drawn, the others are
+/// the average of their neighbours.
+namespace drip.forms
+
+const W: i32 = 368
+const PIECES: u32 = 14
+const BALLS: u32 = 48
+
+/// Which root of the quadratic counts, and whether the top is cut into points.
+const OUTER: u16 = 0
+const INNER: u16 = 1
+const POINTED: u16 = 2
+
+@repr(C) @derive(Copy)
+pub struct Turned {
+    x: f32              // the origin of its axis, and the axis: unit length
+    y: f32
+    z: f32
+    wx: f32
+    wy: f32
+    wz: f32
+    c0: f32
+    c1: f32
+    c2: f32
+    lo: f32             // the part of the axis that is there
+    hi: f32
+    glow: f32           // its own light: thin things let more through
+    kind: u16
+    far: i16            // how far away it counts as, in 1/256
+    x0: i16             // what it covers of the picture at most: columns, and rows as itself and as its mirror image
+    x1: i16
+    y0: i16
+    y1: i16
+    m0: i16
+    m1: i16
+}
+
+/// A small ball as the picture has it: its middle, its radius in pixels, where the floor shows it, and the light of its own
+/// it has beyond the one all are drawn from.
+@repr(C) @derive(Copy)
+struct Bead { x: f32, y: f32, e: f32, image: f32, far: f32, glow: i32 }
+
+/// Where a mirrored ray ends in the sky (256ths of a circle and 128ths of half one), the surface's own light, and how much
+/// the sky counts.
+@derive(Copy)
+pub struct Spot { u: i32, v: i32, own: i32, w: i32 }
+
+/// The same as two words of two halves, so that a pixel takes two additions and not four: latitude and longitude, both in
+/// 256ths, and own light in 256ths and the sky's share in 16384ths. What the lower half carries over is too little to see.
+@repr(C) @derive(Copy)
+pub struct Place { pub at: u32, pub light: u32 }
+
+@inline(always)
+@overflow(wrap)
+pub fn pack(s: Spot) -> Place { Place { at: (s.v.to_u32() & 0xffff_0000u32) | (s.u.to_u32() >> 16u32), light: ((s.own >> 8i32).to_u32() << 16u32) | (std.num.min(s.w >> 2i32, 65535i32).to_u32()) } }
+
+/// From p to q in `i` of a pixel each, the short way round.
+@inline(always)
+@overflow(wrap)
+fn lead(p: u32, q: u32, i: f32) -> u32 {
+    let d = (q - p).to_i32()
+    let low = (d << 16i32) >> 16i32
+    let high = (d - low) >> 16i32
+    (((high.to_f32() * i).to_i32() << 16i32) + (low.to_f32() * i).to_i32()).to_u32()
+}
+@inline(always)
+@overflow(wrap)
+fn toward(p: Place, q: Place, i: f32) -> Place {
+    // The sky's share is never negative and may use all 16 bits.
+    let w = (q.light & 0xffffu32).to_i32() - (p.light & 0xffffu32).to_i32()
+    let own = (q.light >> 16u32).to_i32() - (p.light >> 16u32).to_i32()
+    Place { at: lead(p.at, q.at, i), light: (((own.to_f32() * i).to_i32() << 16i32) + (w.to_f32() * i).to_i32()).to_u32() }
+}
+@inline(always)
+@overflow(wrap)
+fn Place.on(p: Place, by: Place, n: i32) -> Place { Place { at: p.at + by.at * n.to_u32(), light: p.light + by.light * n.to_u32() } }
+
+const SIDE: u32 = 13
+/// How far across a round thing each place is: (1 - cos) / 2 of 15 degrees more each time. Tables here are 16 or 64 long
+/// where 13 or 49 would do: an index of so many bits needs no check.
+const ACROSS: [f32; 16] = [0.0, 0.0170371, 0.0669873, 0.1464466, 0.25, 0.3705905, 0.5, 0.6294095, 0.75, 0.8535534, 0.9330127, 0.9829629, 1.0, 1.0, 1.0, 1.0]
+
+@repr(C)
+pub struct Forms {
+    pieces: [Turned; 14]
+    beads: [Bead; 48]
+    order: [u8; 64]     // farthest first; pieces count from 64
+    model: [Place; 169] // the ball that stands for all: 13 x 13 places, steps of 15 degrees up and across
+    n: u32
+    balls: u32
+    pub ex: f32         // the eye, and the picture's three directions: ahead (as long as the lens), right, up
+    pub ey: f32
+    pub ez: f32
+    ax: f32
+    ay: f32
+    az: f32
+    pub rx: f32
+    pub rz: f32
+    ux: f32
+    uy: f32
+    uz: f32
+    lens: f32
+    short: f32          // one over the lens
+    pub turn: f32       // how far the sky has gone round, in 1/256
+    pub down: f32       // the whole picture is this many pixels lower
+    mirror: bool        // the floor shows it
+}
+
+/// How much of a thing of radius `r` its own light gets through.
+fn thin(r: f32) -> f32 { 0.09 + 0.20 * std.f32.clamp(2.0 - r / 0.21, 0.0, 1.0) }
+
+/// Looks from `away` and `high`, `round` the middle, at the height `aim`, and clears the stage. `zoom` is the lens: half
+/// the picture's height. `turn` is where the sky has got to, and the picture hangs `down` pixels low.
+pub fn Forms.look(mut s: Forms, round: f32, high: f32, away: f32, aim: f32, zoom: f32, turn: f32, down: f32) {
+    s.down = down
+    s.mirror = true
+    s.n = 0u32
+    s.balls = 0u32
+    let n = std.f32.sin(round)
+    let c = std.f32.cos(round)
+    s.ex = n * away
+    s.ey = high
+    s.ez = -c * away
+    let dy = aim - high
+    let k = 1.0 / (away * away + dy * dy).sqrt()
+    let l = zoom * 224.0
+    s.lens = l
+    s.short = 1.0 / l
+    s.ax = -n * away * k * l
+    s.ay = dy * k * l
+    s.az = c * away * k * l
+    s.rx = c
+    s.rz = n
+    s.ux = n * dy * k
+    s.uy = away * k
+    s.uz = -c * dy * k
+    s.turn = turn
+}
+
+/// A small ball.
+pub fn Forms.ball(mut s: Forms, x: f32, y: f32, z: f32, r: f32) {
+    if s.balls >= BALLS { return }
+    let (px, py, d) = s.place(x, y, z)
+    let (_, image, _) = s.place(x, -y, z)
+    // Seen from up close, a ball's outline is a little wider than the ball.
+    let e = r * s.lens * drip.fast.rsqrt(std.f32.max(d * d - r * r, 0.04))
+    s.beads[s.balls] = Bead { x: px, y: py, e, image, far: d, glow: ((thin(r) - MODEL_GLOW) * 0.75 * 8323072.0).to_i32() }
+    s.balls += 1
+}
+const MODEL_GLOW: f32 = 0.19
+
+fn Forms.put(mut s: Forms, t: Turned) {
+    if s.n >= PIECES { return }
+    s.pieces[s.n] = t
+    s.n += 1
+}
+
+/// The cone that touches two balls, from the one at a (radius ra) to the one at b (radius rb). The balls are not drawn.
+pub fn Forms.cone(mut s: Forms, ax: f32, ay: f32, az: f32, ra: f32, bx: f32, by: f32, bz: f32, rb: f32) {
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let i = drip.fast.rsqrt(dx * dx + dy * dy + dz * dz)
+    let h = drip.fast.over(i)
+    // Where it touches: as far up each ball as the cone is steep.
+    let b = (ra - rb) * i
+    let a = drip.fast.rsqrt(1.0 - b * b)
+    let k = b * a
+    let r0 = ra * a
+    s.put(Turned { x: ax, y: ay, z: az, wx: dx * i, wy: dy * i, wz: dz * i, c0: r0 * r0, c1: -2.0 * r0 * k, c2: k * k, lo: ra * b, hi: h + rb * b,
+        glow: thin((ra + rb) * 0.5), kind: OUTER, far: 0, x0: 0, x1: 0, y0: 0, y1: 0, m0: 0, m1: 0 })
+}
+
+/// A piece turned round the upright axis through x = z = 0, from height `lo` to `hi` above `y`.
+fn Forms.lathe(mut s: Forms, y: f32, c0: f32, c1: f32, c2: f32, lo: f32, hi: f32, glow: f32, kind: u16) {
+    s.put(Turned { x: 0.0, y, z: 0.0, wx: 0.0, wy: 1.0, wz: 0.0, c0, c1, c2, lo, hi, glow, kind, far: 0, x0: 0, x1: 0, y0: 0, y1: 0, m0: 0, m1: 0 })
+}
+
+/// Where a point is in the picture, and how far away.
+pub fn Forms.place(s: Forms, px: f32, py: f32, pz: f32) -> (f32, f32, f32) {
+    let x = px - s.ex
+    let y = py - s.ey
+    let z = pz - s.ez
+    let d = std.f32.max((x * s.ax + y * s.ay + z * s.az) * s.short, 0.1)
+    let k = s.lens * drip.fast.over(d)
+    ((x * s.rx + z * s.rz) * k + 184.0, 224.0 + s.down - (x * s.ux + y * s.uy + z * s.uz) * k, d)
+}
+
+/// The ray through the middle column of row y; every column to the right adds (rx, 0, rz). Seen in the floor if `image`.
+pub fn Forms.ray(s: Forms, y: i32, image: bool) -> (f32, f32, f32) {
+    let sy = y.to_f32() - 223.5 - s.down
+    let dy = s.ay - s.uy * sy
+    (s.ax - s.ux * sy, if image { -dy } else { dy }, s.az - s.uz * sy)
+}
+
+/// The same with length 1, and how steeply it goes down.
+pub fn Forms.view(s: Forms, row: i32, image: bool) -> (f32, f32, f32, f32) {
+    let (x, y, z) = s.ray(row, image)
+    let i = drip.fast.rsqrt(x * x + y * y + z * z)
+    (x * i, y * i, z * i, (y * i).abs())
+}
+
+/// After the shapes: what each covers, the order to draw them in, and the one ball for all. `nearer` is for shapes that
+/// belong in front of where their middle is, or behind.
+fn Forms.settle(mut s: Forms, nearer: [f32]) {
+    for i in 0..s.balls { s.sort(i, i) }
+    for i in 0..s.n {
+        let f = s.pieces[i]
+        let a = Box { x0: 999.0, x1: -999.0, y0: 999.0, y1: -999.0 }
+        let b = a
+        // Three slices through it: both ends, and the widest place between.
+        let wide = if f.c2 < 0.0 { std.f32.clamp(-0.5 * f.c1 / f.c2, f.lo, f.hi) } else { (f.lo + f.hi) * 0.5 }
+        for k in 0..3u32 {
+            let m = if k == 0u32 { f.lo } else if k == 1u32 { f.hi } else { wide }
+            let r = drip.fast.root(f.c0 + (f.c1 + f.c2 * m) * m)
+            s.disc(mut a, f.x + f.wx * m, f.y + f.wy * m, f.z + f.wz * m, r, f.wx, f.wy, f.wz)
+            s.disc(mut b, f.x + f.wx * m, -f.y - f.wy * m, f.z + f.wz * m, r, f.wx, -f.wy, f.wz)
+        }
+        s.pieces[i].x0 = edge(a.x0, 367.0)
+        s.pieces[i].x1 = edge(a.x1, 367.0)
+        s.pieces[i].y0 = edge(a.y0, 447.0)
+        s.pieces[i].y1 = edge(a.y1, 447.0)
+        s.pieces[i].m0 = edge(b.y0, 447.0)
+        // Leaning things and insides leave no image on the floor: it is too dim to tell.
+        s.pieces[i].m1 = if f.wy < 1.0 || f.kind & INNER != 0 { -1 } else { edge(b.y1, 447.0) }
+        let m = (f.lo + f.hi) * 0.5
+        let (_, _, d) = s.place(f.x + f.wx * m, f.y + f.wy * m, f.z + f.wz * m)
+        s.pieces[i].far = ((d - (if i < nearer.len().to_u32() { nearer[i] } else { 0.0 })) * 256.0).to_i32().to_i16()
+        s.sort(s.balls + i, 64 + i)
+    }
+    // Places that no ball here looks at can be left out.
+    let every: u32 = 2
+    for i in 0..s.balls { if s.beads[i].e > 40.0 { every = 1u32 } }
+    for i in 0..SIDE {
+        for j in 0..SIDE {
+            if every == 2u32 && j & 1u32 == 1u32 && j % 3u32 != 0u32 { continue }
+            let y = ACROSS[i & 15u32] * 2.0 - 1.0
+            let flat = drip.fast.root(1.0 - y * y)
+            let x = (ACROSS[j & 15u32] * 2.0 - 1.0) * flat
+            let c = drip.fast.root(1.0 - x * x - y * y)
+            let l = s.short
+            let p = shine(s.rx * x + s.ux * y - s.ax * l * c, s.uy * y - s.ay * l * c, s.rz * x + s.uz * y - s.az * l * c, s.ax * l, s.ay * l, s.az * l, c, MODEL_GLOW, 1.0, s.turn)
+            s.model[i * SIDE + j] = pack(p)
+        }
+    }
+}
+
+fn Forms.depth(s: Forms, what: u32) -> f32 { if what >= 64u32 { s.pieces[what - 64].far.to_f32() / 256.0 } else { s.beads[what].far } }
+
+/// Puts shape `what` in its place among the `n` before it.
+fn Forms.sort(mut s: Forms, n: u32, what: u32) {
+    let far = s.depth(what)
+    let j = n
+    while j > 0u32 && s.depth(s.order[j - 1].to_u32()) < far {
+        s.order[j] = s.order[j - 1]
+        j -= 1
+    }
+    s.order[j] = what.to_u8()
+}
+
+/// A part of the picture.
+@derive(Copy)
+struct Box { x0: f32, x1: f32, y0: f32, y1: f32 }
+
+/// Widens a box by a disc about the axis w: by the points of its rim farthest right and left, up and down.
+fn Forms.disc(s: Forms, mut b: Box, x: f32, y: f32, z: f32, r: f32, wx: f32, wy: f32, wz: f32) {
+    for k in 0..2u32 {
+        let ax = if k == 0u32 { s.rx } else { s.ux }
+        let ay = if k == 0u32 { 0.0 } else { s.uy }
+        let az = if k == 0u32 { s.rz } else { s.uz }
+        let c = ax * wx + ay * wy + az * wz
+        let i = r * drip.fast.rsqrt(1.0 - c * c + 0.0001)
+        let px = (ax - wx * c) * i
+        let py = (ay - wy * c) * i
+        let pz = (az - wz * c) * i
+        s.mark(mut b, x + px, y + py, z + pz, r)
+        s.mark(mut b, x - px, y - py, z - pz, r)
+    }
+}
+
+/// Widens a box by a point, and a little more: what is round bulges past its slices when it is close.
+fn Forms.mark(s: Forms, mut b: Box, px: f32, py: f32, pz: f32, r: f32) {
+    let (x, y, d) = s.place(px, py, pz)
+    let e = 2.0 + 0.04 * r * s.lens * drip.fast.over(d)
+    b.x0 = std.f32.min(b.x0, x - e)
+    b.x1 = std.f32.max(b.x1, x + e)
+    b.y0 = std.f32.min(b.y0, y - e)
+    b.y1 = std.f32.max(b.y1, y + e)
+}
+
+fn edge(x: f32, most: f32) -> i16 { std.f32.clamp(x, -1.0, most + 1.0).to_i32().to_i16() }
+
+// ---- the three scenes: look first, then one of these ----
+
+/// The logo's drop: a ball, a small one 1.725 above it, and the cone between. `swell` makes it wider and lower.
+pub fn Forms.drop(mut s: Forms, swell: f32) {
+    let r = 1.0 + swell
+    let h = 1.725 * (1.0 - swell * 1.6)
+    s.ball(0.0, 1.22 + h, 0.0, 0.1266)
+    s.lathe(1.22, r * r, 0.0, -1.0, -r, r * (r - 0.1266) / h + 0.03, thin(r), OUTER)
+    s.cone(0.0, 1.22, 0.0, r, 0.0, 1.22 + h, 0.0, 0.1266)
+    s.settle([0.1, 0.2])
+}
+
+fn hash(n: u32) -> f32 {
+    let a = n.wrapping_mul(2654435761u32)
+    let b = (a ^ (a >> 15u32)).wrapping_mul(2246822519u32)
+    ((b ^ (b >> 13u32)) >> 8u32).to_f32() / 16777216.0
+}
+
+/// Blood stopped in the air: 46 balls of many sizes.
+pub fn Forms.frozen(mut s: Forms) {
+    for i in 0..46u32 {
+        let k = hash(i * 5 + 4)
+        s.ball((hash(i * 5 + 1) - 0.5) * 6.4, 0.35 + hash(i * 5 + 2) * 6.6, (hash(i * 5 + 3) - 0.62) * 5.0, 0.07 + k * k * k * 0.62)
+    }
+    s.settle([])
+}
+
+const EIGHT: [f32; 8] = [1.0, 0.7071068, 0.0, -0.7071068, -1.0, -0.7071068, 0.0, 0.7071068]
+
+/// The crown: a flared wall cut into eight points, a rim at its foot, a bead on every point and a droplet above it, a
+/// bowl inside, and one ball risen from the middle.
+pub fn Forms.crown(mut s: Forms) {
+    s.lathe(0.0, 1.277, 0.118, 0.595, 0.3, 1.66, 0.34, INNER | POINTED)
+    s.lathe(0.0, 2.161, -0.364, 0.676, 0.2, 1.66, 0.34, POINTED)
+    s.lathe(0.15, 2.56, 0.0, -9.0, -0.15, 0.18, 0.16, OUTER)
+    s.lathe(0.0, 0.1764, -0.162, 0.0373, 0.1, 1.68, 0.2, OUTER)
+    s.lathe(0.0, -0.1, 3.6, 0.0, 0.06, 0.42, 0.2, INNER)
+    s.ball(0.0, 1.95, 0.0, 0.36)
+    for i in 0..8u32 {
+        let c = EIGHT[i]
+        let n = EIGHT[(i + 6) & 7u32]
+        s.ball(c * 1.79, 1.66, n * 1.79, 0.17)
+        s.ball(c * 2.22, 2.30, n * 2.22, 0.085)
+    }
+    // The inside of the wall is seen at the back, its outside and the rim at the front.
+    s.settle([-0.95, 0.5, 0.9, 0.0, -0.9])
+    // What the floor shows of it is too dim for what it costs.
+    s.mirror = false
+}
+
+// ---- drawing ----
+
+// std.f32.min and max look after what is not a number; here everything is.
+@inline(always)
+fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// One strip.
+@overflow(wrap)
+pub fn Forms.draw(s: Forms, mut ink: [u8], top: i32, sky: [u8]) {
+    if ink.len() != 5888 || sky.len() != drip.sky.SIZE { return }
+    let all = s.n + s.balls
+    // The floor is a mirror: the same things, seen along the ray it sends back. How much it sends depends on the angle.
+    let down = -(s.ay - s.uy * ((top + 8).to_f32() - 223.5 - s.down)) / s.lens
+    if down > 0.0 && s.mirror {
+        let c = 1.0 - least(down, 1.0)
+        let dim = 0.30 + 0.68 * c * c * c
+        for k in 0..all {
+            let i = s.order[k].to_u32()
+            if i >= 64u32 { s.piece(mut ink, s.pieces[i - 64], top, true, dim, sky) } else if s.beads[i].e > 14.0 { s.bead(mut ink, s.beads[i], top, true, dim, sky) }
+        }
+    }
+    for k in 0..all {
+        let i = s.order[k].to_u32()
+        if i >= 64u32 { s.piece(mut ink, s.pieces[i - 64], top, false, 1.0, sky) } else { s.bead(mut ink, s.beads[i], top, false, 1.0, sky) }
+    }
+    let r: i32 = 0
+    while r < 15 {
+        let a = (r * W).to_u64()
+        // The last row would need the next strip's first: it is the one above it again.
+        between(mut ink[a..a + 1104 - (if r == 14 { 368u64 } else { 0u64 })])
+        r += 2
+    }
+}
+
+/// Fills the second of three rows with the average of the others, or of the one there is. Inks are under 128. On the chip
+/// `pie_between` (port/pie.h) does this.
+@inline(never)
+@overflow(wrap)
+pub fn between(mut rows: [u8]) {
+    let below: u32 = if rows.len() < 1104 { 0 } else { 736 }
+    let i: u32 = 0
+    while i < 368u32 {
+        rows[i + 368] = ((rows[i].to_u32() + rows[i + below].to_u32()) >> 1u32).to_u8()
+        i += 1
+    }
+}
+
+/// A small ball's part of a strip, from the model.
+@overflow(wrap)
+fn Forms.bead(s: Forms, mut ink: [u8], b: Bead, top: i32, image: bool, dim: f32, sky: [u8]) {
+    let cy = if image { b.image } else { b.y }
+    if cy + b.e < top.to_f32() || cy - b.e > (top + 15).to_f32() { return }
+    let i = drip.fast.over(b.e)
+    let d8 = (dim * 256.0).to_i32()
+    let skip: u32 = if b.e > 40.0 { 1 } else if b.e > 20.0 { 2 } else { 3 }
+    let n = 12 / skip
+    let cx = b.x - 184.0
+    let now: [Place; 16] = [Place { at: 0, light: 0 }; 16]
+    let r: i32 = 0
+    while r < 16 {
+        let up = cy - (top + r).to_f32() - 0.5
+        let h2 = b.e * b.e - up * up
+        if h2 > 0.0 {
+            // The angle up the ball, in steps of the model. In the mirror it is upside down.
+            let y = up.abs() * i
+            let a = 6.0 - drip.fast.root(1.0 - y) * (6.0 - y * (0.81 - y * 0.2838))
+            let fy = std.f32.clamp(if (up < 0.0) != image { 6.0 - a } else { 6.0 + a }, 0.0, 11.99)
+            let iy = fy.to_i32()
+            let ky = fy - iy.to_f32()
+            let j: u32 = 0
+            while j <= n {
+                let at = iy.to_u32() * SIDE + j * skip
+                let p = s.model[at]
+                let m = p.on(toward(p, s.model[at + SIDE], ky), 1)
+                let own = (drip.gfx.imax((m.light >> 16u32).to_i32() + (b.glow >> 8i32), 0) * d8) >> 8i32
+                now[j & 15u32] = Place { at: m.at, light: (own.to_u32() << 16u32) | (((m.light & 0xffffu32) * d8.to_u32()) >> 8u32) }
+                j += 1
+            }
+            let h = drip.fast.root(h2)
+            let at = (r * W).to_u32().to_u64()
+            let line = Line { from: cx - h, wide: h * 2.0, e0: h2 - cx * cx, e1: 2.0 * cx, e2: -1.0, k: i * 0.5, left: 0, right: W - 1, n, skip, aside: aside(top + r) }
+            line.lay(mut ink[at..at + 368], now, sky)
+        }
+        r += 2
+    }
+}
+
+@inline(always)
+fn aside(y: i32) -> u32 { if y & 2 == 0 { 0u32 } else { 0x0080_0080u32 } }
+
+/// One row of anything round: where its outline starts and how wide it is, the curve that is 0 on the outline and grows
+/// by 1 / k a pixel, the columns it may use, and how its places lie. Every other row looks at the sky half a step
+/// `aside`, and the row between two is their average: that rounds the sky's corners. Columns count from the middle here.
+@derive(Copy)
+struct Line { from: f32, wide: f32, e0: f32, e1: f32, e2: f32, k: f32, left: i32, right: i32, n: u32, skip: u32, aside: u32 }
+
+@overflow(wrap)
+fn Line.lay(l: Line, mut to: [u8], now: [Place; 16], sky: [u8]) {
+    let j: u32 = 0
+    while j < l.n {
+        let (x, end, here, by) = l.stretch(now, j)
+        if x < end { l.stroke(mut to, x, end, here, by, j, sky) }
+        j += 1
+    }
+}
+
+/// Columns x to `end` of stretch j. Only next to the outline is a pixel less than covered.
+@inline(always)
+@overflow(wrap)
+fn Line.stroke(l: Line, mut to: [u8], x: i32, end: i32, here: Place, by: Place, j: u32, sky: [u8]) {
+    if j == 0u32 || j + 1 == l.n || l.wide < 40.0 {
+        let a = l.soft(x)
+        let b = l.soft(end)
+        if a < 1.0 || b < 1.0 {
+            edge_on(mut to[x.to_u32().to_u64()..end.to_u32().to_u64()], here, by, 9.0, 0.0, a, (b - a) * drip.fast.over((end - x).to_f32()), sky)
+            return
+        }
+    }
+    fill(mut to[x.to_u32().to_u64()..end.to_u32().to_u64()], here, by, sky)
+}
+
+@inline(always)
+fn Line.soft(l: Line, at: i32) -> f32 {
+    let x = at.to_f32() - 183.5
+    ((l.e2 * x + l.e1) * x + l.e0) * l.k + 0.3
+}
+
+/// The pixels from place j to the next: the first, one past the last, the light at the first and what each pixel adds.
+@inline(always)
+@overflow(wrap)
+fn Line.stretch(l: Line, now: [Place; 16], j: u32) -> (i32, i32, Place, Place) {
+    let a = l.from + l.wide * ACROSS[(j * l.skip) & 15u32]
+    let b = l.from + l.wide * ACROSS[((j + 1) * l.skip) & 15u32]
+    // Column 183.5 is 0; the added 1000 keeps the rounding on one side.
+    let x = drip.gfx.imax((a + 1184.5).to_i32() - 1000, l.left)
+    let end = drip.gfx.imin((b + 1184.5).to_i32() - 1000, l.right + 1)
+    if x >= end { return (x, end, Place { at: 0, light: 0 }, Place { at: 0, light: 0 }) }
+    let p = now[j & 15u32]
+    let q = now[(j + 1) & 15u32]
+    let i = drip.fast.over(b - a + 0.01)
+    let at = p.on(toward(p, q, (x.to_f32() - 183.5 - a) * i), 1)
+    (x, end, Place { at: at.at + l.aside, light: at.light }, toward(p, q, i))
+}
+
+/// A row through a piece: everything that is the same for all its rays.
+struct Cut { qx: f32, qy: f32, qz: f32, mo: f32, g: f32, half: f32, m0: f32, m1: f32, a0: f32, a1: f32, a2: f32, b0: f32, b1: f32, e0: f32, e1: f32, e2: f32,
+    dx: f32, dy: f32, dz: f32, rx: f32, rz: f32, dd: f32, side: f32 }
+
+fn Forms.cut(s: Forms, f: Turned, y: i32, image: bool) -> Cut {
+    let sy = y.to_f32() - 223.5 - s.down
+    let dx = s.ax - s.ux * sy
+    let dz = s.az - s.uz * sy
+    let dy = if image { s.uy * sy - s.ay } else { s.ay - s.uy * sy }
+    let dd = dx * dx + dy * dy + dz * dz
+    let qx = s.ex - f.x
+    let qy = (if image { -s.ey } else { s.ey }) - f.y
+    let qz = s.ez - f.z
+    let mo = qx * f.wx + qy * f.wy + qz * f.wz
+    let g = 1.0 + f.c2
+    let gm = g * mo + 0.5 * f.c1
+    let m0 = dx * f.wx + dy * f.wy + dz * f.wz
+    let m1 = s.rx * f.wx + s.rz * f.wz
+    // For the ray through column x: a t^2 + 2 b t + c = 0, with a and b running along the row.
+    let a0 = dd - g * m0 * m0
+    let a1 = -2.0 * g * m0 * m1
+    let a2 = 1.0 - g * m1 * m1
+    let b0 = qx * dx + qy * dy + qz * dz - gm * m0
+    let b1 = qx * s.rx + qz * s.rz - gm * m1
+    let c = qx * qx + qy * qy + qz * qz - g * mo * mo - f.c1 * mo - f.c0
+    Cut { qx, qy, qz, mo, g, half: 0.5 * f.c1, m0, m1, a0, a1, a2, b0, b1, e0: b0 * b0 - c * a0, e1: 2.0 * b0 * b1 - c * a1, e2: b1 * b1 - c * a2, dx, dy, dz, rx: s.rx,
+        rz: s.rz, dd, side: if f.kind & INNER != 0 { 1.0 } else { -1.0 } }
+}
+
+/// A piece's part of a strip. Where its mirrored rays go and how far inside its ends it is are worked out in the first and
+/// the last row only.
+@overflow(wrap)
+fn Forms.piece(s: Forms, mut ink: [u8], f: Turned, top: i32, image: bool, dim: f32, sky: [u8]) {
+    let ya = (drip.gfx.imax(top, (if image { f.m0 } else { f.y0 }).to_i32()) + 1) & -2
+    let yb = drip.gfx.imin(top + 14, (if image { f.m1 } else { f.y1 }).to_i32()) & -2
+    let left = drip.gfx.imax(f.x0.to_i32(), 0)
+    let right = drip.gfx.imin(f.x1.to_i32(), W - 1)
+    if left > right || ya > yb { return }
+    // Rows that only the box reaches are not worth a ray.
+    let first = s.cut(f, ya, image)
+    while ya <= yb && !first.meets() {
+        ya += 2
+        first = s.cut(f, ya, image)
+    }
+    let last = s.cut(f, yb, image)
+    while yb > ya && !last.meets() {
+        yb -= 2
+        last = s.cut(f, yb, image)
+    }
+    if ya > yb { return }
+    let rough = first.line(f, left, right, 12u32, 1u32).wide
+    let skip: u32 = if rough < 36.0 { 3 } else if image || rough < 90.0 { 2 } else { 1 }
+    let n = 12 / skip
+    let rows = (yb - ya) >> 1i32
+    let part: f32 = if rows > 0 { 1.0 / rows.to_f32() } else { 0.0 }
+    let la = first.line(f, left, right, n, skip)
+    let lb = last.line(f, left, right, n, skip)
+    // The crown's points want a closer look than the light does: four places for one.
+    let fine: u32 = if f.kind & POINTED == 0 { 1 } else if image { 2 } else { 4 }
+    let inside: [f32; 64] = [0.0; 64]
+    let deeper: [f32; 64] = [0.0; 64]
+    let low: f32 = 99.0
+    let high: f32 = -99.0
+    let i: u32 = 0
+    while i <= n * fine {
+        let k = (if fine == 4u32 { i >> 2u32 } else if fine == 2u32 { i >> 1u32 } else { i }) * skip
+        let at = ACROSS[k & 15u32]
+        let rest = i & (fine - 1)
+        if rest != 0u32 { at += (ACROSS[(k + skip) & 15u32] - at) * (if fine == 4u32 { 0.25 } else { 0.5 }) * rest.to_f32() }
+        let a = first.inside(f, la.from + la.wide * at)
+        let b = if rows > 0 { last.inside(f, lb.from + lb.wide * at) } else { a }
+        inside[i & 63u32] = a
+        deeper[i & 63u32] = (b - a) * part
+        low = least(low, least(a, b))
+        high = most(high, most(a, b))
+        i += 1
+    }
+    if high <= 0.0 { return }
+    let now: [Place; 16] = [Place { at: 0, light: 0 }; 16]
+    let by = now
+    i = 0u32
+    while i <= n {
+        let at = ACROSS[(i * skip) & 15u32]
+        let a = pack(first.spot(f, la.from + la.wide * at, dim, s.turn))
+        now[i & 15u32] = a
+        if rows > 0 { by[i & 15u32] = toward(a, pack(last.spot(f, lb.from + lb.wide * at, dim, s.turn)), part) }
+        i += 1
+    }
+    let y = ya
+    while y <= yb {
+        let l = if y == ya { la } else if y == yb { lb } else { s.cut(f, y, image).line(f, left, right, n, skip) }
+        l.aside = aside(y)
+        if l.wide > 0.0 {
+            let at = ((y - top) * W).to_u32().to_u64()
+            if low > 1.0 { l.lay(mut ink[at..at + 368], now, sky) } else { l.ends(mut ink[at..at + 368], now, inside, fine, sky) }
+        }
+        i = 0u32
+        while i <= n {
+            now[i & 15u32] = now[i & 15u32].on(by[i & 15u32], 1)
+            i += 1
+        }
+        if low <= 1.0 {
+            i = 0u32
+            while i <= n * fine {
+                inside[i & 63u32] += deeper[i & 63u32]
+                i += 1
+            }
+        }
+        y += 2
+    }
+}
+
+/// Does the row cross the outline at all?
+@inline(always)
+fn Cut.meets(c: Cut) -> bool { c.e1 * c.e1 - 4.0 * c.e2 * c.e0 > 0.0 }
+
+/// Where the row crosses the outline: there the two roots meet.
+@overflow(wrap)
+fn Cut.line(c: Cut, f: Turned, left: i32, right: i32, n: u32, skip: u32) -> Line {
+    let w = drip.fast.root(c.e1 * c.e1 - 4.0 * c.e2 * c.e0)
+    let i = 0.5 * drip.fast.over(c.e2.abs())
+    let lo = ((if c.e2 < 0.0 { c.e1 } else { -c.e1 }) - w) * i
+    let wide = 2.0 * w * i
+    if c.e2 >= 0.0 {
+        // A cone seen from its end: the outline opens to one side, and the box ends the other.
+        let a = left.to_f32() - 184.0
+        let b = right.to_f32() - 183.0
+        if (a + b) * 0.5 > lo + wide * 0.5 {
+            lo = most(lo + wide, a)
+            wide = most(b - lo, 0.1)
+        } else {
+            wide = most(least(lo, b) - a, 0.1)
+            lo = a
+        }
+    }
+    Line { from: lo, wide, e0: c.e0, e1: c.e1, e2: c.e2, k: c.round(f, lo + wide * 0.5), left, right, n, skip, aside: 0 }
+}
+
+/// One row of a piece that ends somewhere in it: as `Line.lay`, with an eye on how far inside each pixel is.
+@overflow(wrap)
+fn Line.ends(l: Line, mut to: [u8], now: [Place; 16], inside: [f32; 64], fine: u32, sky: [u8]) {
+    let j: u32 = 0
+    while j < l.n {
+        let all = true
+        let any = false
+        let k: u32 = 0
+        while k <= fine {
+            let a = inside[(j * fine + k) & 63u32]
+            if a < 1.0 { all = false }
+            if a > 0.0 { any = true }
+            k += 1
+        }
+        if any {
+            let (x0, end, first, by) = l.stretch(now, j)
+            if all && x0 < end { l.stroke(mut to, x0, end, first, by, j, sky) }
+            else if x0 < end {
+                let x = x0
+                let here = first
+                let from = l.from + l.wide * ACROSS[(j * l.skip) & 15u32]
+                let wide = (l.from + l.wide * ACROSS[((j + 1) * l.skip) & 15u32] - from) * (if fine == 4u32 { 0.25 } else if fine == 2u32 { 0.5 } else { 1.0 })
+                let i = drip.fast.over(wide + 0.01)
+                k = 0u32
+                while k < fine {
+                    let a = inside[(j * fine + k) & 63u32]
+                    let b = inside[(j * fine + k + 1) & 63u32]
+                    let next = if k + 1 == fine { end } else { drip.gfx.imin((from + wide * (k + 1).to_f32() + 1184.5).to_i32() - 1000, end) }
+                    if x < next {
+                        if a > 0.0 || b > 0.0 {
+                            let sa = l.soft(x)
+                            let sb = l.soft(next)
+                            let di = (b - a) * i
+                            let here_in = a + di * (x.to_f32() - 183.5 - from - wide * k.to_f32())
+                            if sa >= 1.0 && sb >= 1.0 { cross(mut to[x.to_u32().to_u64()..next.to_u32().to_u64()], here, by, here_in, di, sky) }
+                            else { edge_on(mut to[x.to_u32().to_u64()..next.to_u32().to_u64()], here, by, here_in, di, sa, (sb - sa) * drip.fast.over((next - x).to_f32()), sky) }
+                        }
+                        here = here.on(by, next - x)
+                        x = next
+                    }
+                    k += 1
+                }
+            }
+        }
+        j += 1
+    }
+}
+
+/// What turns the discriminant into pixels inside the outline.
+@overflow(wrap)
+fn Cut.round(c: Cut, f: Turned, x: f32) -> f32 {
+    let t = most(-(c.b0 + c.b1 * x) * drip.fast.over((c.a2 * x + c.a1) * x + c.a0), 0.0001)
+    let m = c.mo + t * (c.m0 + c.m1 * x)
+    let r2 = most(f.c0 + (f.c1 + f.c2 * m) * m, 0.0001)
+    0.5 * drip.fast.over(t * (c.dd + x * x)) * drip.fast.rsqrt(r2)
+}
+
+/// How far inside its two ends, or under the crown's edge, the ray through column x lands, in pixels.
+@inline(always)
+@overflow(wrap)
+fn Cut.inside(c: Cut, f: Turned, x: f32) -> f32 {
+    let t = (c.side * drip.fast.root((c.e2 * x + c.e1) * x + c.e0) - c.b0 - c.b1 * x) * drip.fast.over((c.a2 * x + c.a1) * x + c.a0)
+    let m = c.mo + t * (c.m0 + c.m1 * x)
+    let it = drip.fast.over(most(t, 0.0001))
+    if f.kind & POINTED == 0 { return least(m - f.lo, f.hi - m) * it }
+    // The eighth power of the direction, as a complex number: its real part is the cosine of eight times the angle.
+    let px = c.qx + t * (c.dx + c.rx * x)
+    let pz = c.qz + t * (c.dz + c.rz * x)
+    let c2 = (px * px - pz * pz) * drip.fast.over(px * px + pz * pz)
+    let c4 = 2.0 * c2 * c2 - 1.0
+    // Wide at the foot, narrow at the top: the fourth power is the square of (1 + cos) / 2.
+    let high = c4 * c4
+    least(0.64 + 1.06 * high * (0.45 + 0.55 * high) - m, m - f.lo) * it
+}
+
+/// Follows the ray through column x to the piece, or to where it comes closest, and on from there.
+@overflow(wrap)
+fn Cut.spot(c: Cut, f: Turned, x: f32, dim: f32, turn: f32) -> Spot {
+    let gap = drip.fast.root((c.e2 * x + c.e1) * x + c.e0)
+    let t = (c.side * gap - c.b0 - c.b1 * x) * drip.fast.over((c.a2 * x + c.a1) * x + c.a0)
+    let m = c.mo + t * (c.m0 + c.m1 * x)
+    let vx = c.dx + c.rx * x
+    let vz = c.dz + c.rz * x
+    let vi = drip.fast.rsqrt(c.dd + x * x)
+    let k = c.g * m + c.half
+    let nx = c.qx + t * vx - f.wx * k
+    let ny = c.qy + t * c.dy - f.wy * k
+    let nz = c.qz + t * vz - f.wz * k
+    let ni = drip.fast.rsqrt(nx * nx + ny * ny + nz * nz)
+    let s = ni * -c.side
+    shine(nx * s, ny * s, nz * s, vx * vi, c.dy * vi, vz * vi, gap * vi * ni, f.glow, dim, turn)
+}
+
+/// What a pixel shows.
+@inline(always)
+@overflow(wrap)
+pub fn glimpse(s: [u8], at: u32, light: u32) -> u32 {
+    let there = s[((at >> 16u32) & 0x3f00u32) | ((at >> 8u32) & 0xffu32)].to_u32()
+    std.num.min(((light >> 16u32) + ((there * (light & 0xffffu32)) >> 6u32)) >> 8u32, 127u32)
+}
+
+/// Pixels that are all covered: the light at the first and what each adds.
+@overflow(wrap)
+fn fill(mut to: [u8], a: Place, by: Place, sky: [u8]) {
+    let s: [u8] = sky[0..16384]
+    let at = a.at
+    let light = a.light
+    let n = to.len().to_u32()
+    let i: u32 = 0
+    while i < n {
+        to[i] = glimpse(s, at, light).to_u8()
+        at += by.at
+        light += by.light
+        i += 1
+    }
+}
+
+/// Pixels across which the piece may begin or end: what is outside is skipped, what is inside filled, and only the one or
+/// two on the edge are mixed.
+@overflow(wrap)
+fn cross(mut to: [u8], a: Place, by: Place, in0: f32, di: f32, sky: [u8]) {
+    let n = to.len().to_u32().to_i32()
+    let last = in0 + di * (n - 1).to_f32()
+    if in0 >= 1.0 && last >= 1.0 { return fill(mut to, a, by, sky) }
+    if in0 <= 0.0 && last <= 0.0 { return }
+    if di.abs() < 0.02 { return edge_on(mut to, a, by, in0, di, 9.0, 0.0, sky) }
+    let i = if di > 0.0 { drip.fast.over(di) } else { -drip.fast.over(-di) }
+    // Where it is 0, and where 1.
+    let none = (most(least(-in0 * i, 400.0), -1.0) + 1.0).to_i32()
+    let full = (most(least((1.0 - in0) * i, 400.0), -1.0) + 1.0).to_i32()
+    let p = drip.gfx.imin(drip.gfx.imin(none, full), n)
+    let q = drip.gfx.imin(drip.gfx.imax(none, full), n)
+    if di > 0.0 {
+        if p < q { edge_on(mut to[p.to_u32().to_u64()..q.to_u32().to_u64()], a.on(by, p), by, in0 + di * p.to_f32(), di, 9.0, 0.0, sky) }
+        if q < n { fill(mut to[q.to_u32().to_u64()..n.to_u32().to_u64()], a.on(by, q), by, sky) }
+    } else {
+        if p > 0 { fill(mut to[0..p.to_u32().to_u64()], a, by, sky) }
+        if p < q { edge_on(mut to[p.to_u32().to_u64()..q.to_u32().to_u64()], a.on(by, p), by, in0 + di * p.to_f32(), di, 9.0, 0.0, sky) }
+    }
+}
+
+/// The same at an edge: how far inside the piece and inside its outline the first is, and what each adds.
+@overflow(wrap)
+fn edge_on(mut to: [u8], a: Place, by: Place, in0: f32, di: f32, soft0: f32, ds: f32, sky: [u8]) {
+    let s: [u8] = sky[0..16384]
+    let at = a.at
+    let light = a.light
+    let inside = in0
+    let soft = soft0
+    let n = to.len().to_u32()
+    let i: u32 = 0
+    while i < n {
+        let cover = least(least(inside, soft), 1.0)
+        if cover > 0.0 {
+            let under = to[i].to_f32()
+            to[i] = (under + (glimpse(s, at, light).to_f32() - under) * cover).to_u8()
+        }
+        at += by.at
+        light += by.light
+        inside += di
+        soft += ds
+        i += 1
+    }
+}
+
+/// What a ray along v brings back from a surface facing n; `c` is the cosine between them.
+@inline(always)
+@overflow(wrap)
+pub fn shine(nx: f32, ny: f32, nz: f32, vx: f32, vy: f32, vz: f32, c: f32, glow: f32, dim: f32, turn: f32) -> Spot {
+    // Not quite all the way at the outline: a line of light one pixel wide only flickers.
+    let g = 0.95 - 0.95 * c
+    let g2 = g * g
+    let f = 0.10 + 0.90 * g2 * g2
+    // Its own light: from above, wrapped round, less underneath.
+    let wrap = most(0.5 - 0.225 * nx + 0.31 * ny - 0.32 * nz, 0.0)
+    let own = (1.0 - f) * (glow + 0.62 * wrap * wrap) * (0.84 + 0.22 * ny) * dim
+    // The mirrored ray. Below the horizon it meets the floor first, which sends part of it on; the shape itself is in the
+    // way of some of that.
+    let x = vx + 2.0 * c * nx
+    let y = vy + 2.0 * c * ny
+    let z = vz + 2.0 * c * nz
+    let w = f * dim
+    if y < 0.0 { w *= 0.18 + 0.41 * (1.0 + y) * (1.0 + y) }
+    // Where that is in the sky. Arc functions good to a texel.
+    let up = y.abs()
+    let lat = drip.fast.root(1.0 - up) * (63.5 - up * (8.575 - up * 3.0))
+    let ax = x.abs()
+    let az = z.abs()
+    // Longitude runs from the back (+z), over -x, the front and +x.
+    let flat = ax > az
+    let q = if flat { az * drip.fast.over(ax) } else { ax * drip.fast.over(az + 0.000001) }
+    let e = q * (39.6 - 7.6 * q * q)
+    let from_z = if flat { 64.0 - e } else { e }
+    let lon = if z > 0.0 { 128.0 - from_z } else { from_z }
+    let round = (if x < 0.0 { -lon } else { lon }) + turn + 128.0
+    Spot { u: (round * 65536.0).to_i32() << 8i32, v: (lat * 16777216.0).to_i32(), own: (own * 8323072.0).to_i32(), w: (w * 131072.0).to_i32() }
+}

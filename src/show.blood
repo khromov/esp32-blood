@@ -1,5 +1,5 @@
 /// Requiem: what happens when you hold the drop. The hidden song from blood-lang.org (MIT, (c) 2026 Anomaly) over
-/// ray-traced blood: baked rays lit live, and one scene traced on the spot. Every drum owns a lamp.
+/// blood that is ray-traced as you watch. Every drum owns a lamp.
 namespace drip.show
 
 const DROPS: u64 = 140
@@ -21,14 +21,13 @@ pub struct Show {
     age: f32
     pub phase: u32
     bar: u32
-    lamps: drip.rays.Lamps
+    lamps: drip.sky.Lamps
     dark: bool          // the sky has been cleared for this run
     turn: f32           // how far the sky has gone round, in 1/256
     lean: f32           // and how far the board's tilt pushes it
-    orbit: f32          // the camera's place in a baked orbit, in frames
-    at: u32             // the frame being shown, as an address in the pack
-    shift: i32
-    shot: u32           // 0 to 4 a baked shot, 9 the live scene
+    round: f32          // how far the camera has gone round, in radians
+    last: f32           // seconds into the last part
+    shot: u32           // which of the shots below
     beat: u32
     jolt: f32           // the snare tears the picture: 1 to 0
     luck: u32
@@ -41,6 +40,7 @@ pub struct Show {
     pub gain: f32
     pub over: bool
     scene: drip.trace.Scene
+    forms: drip.forms.Forms
 }
 
 @overflow(wrap)
@@ -60,7 +60,6 @@ pub fn Show.start(mut s: Show) {
     s.over = false
     s.dark = false
     s.turn = 0.0
-    s.orbit = 0.0
     s.fade = 0.0
     s.gain = 0.0
     s.punch = 0.0
@@ -96,6 +95,13 @@ fn Show.strike(mut s: Show) {
     }
 }
 
+const DROP: u32 = 0
+const MACRO: u32 = 1
+const FROZEN: u32 = 2
+const CROWN: u32 = 3
+const WORD: u32 = 4
+const FLIGHT: u32 = 9
+
 /// The edit: what each beat of each bar shows. 0 the drop, 1 the drop up close, 2 frozen blood, 3 the crown, 4 the word,
 /// 9 the scene that is traced live.
 const CUTS: [[u8; 4]; 19] = [
@@ -107,7 +113,7 @@ const CUTS: [[u8; 4]; 19] = [
     b"4444", b"4434", b"4444"]
 
 @overflow(wrap)
-pub fn Show.update(mut s: Show, h: drip.link.Heard, f: drip.Finger, ax: f32, ay: f32, clap: bool, dt: f32, pack: [u32], mut sky: [u8]) {
+pub fn Show.update(mut s: Show, h: drip.link.Heard, f: drip.Finger, ax: f32, ay: f32, clap: bool, dt: f32, mut sky: [u8]) {
     s.age += dt
     // The first blocks can still belong to the scene before.
     let live = s.age > 0.25
@@ -148,39 +154,46 @@ pub fn Show.update(mut s: Show, h: drip.link.Heard, f: drip.Finger, ax: f32, ay:
     s.lean += (ax * 70.0 - s.lean) * std.f32.min(dt * 9.0, 1.0)
 
     let k = (CUTS[std.num.clamp(bar, 0, 18).to_u32()][beat] - '0').to_u32()
-    // A cut lands somewhere else on the orbit each time.
-    if k != s.shot { s.orbit = s.unit() * 11.0 }
+    // A cut lands somewhere else on the way round each time.
+    if k != s.shot {
+        s.round = s.unit() * 6.28
+    }
     s.shot = k
     s.beat = beat
-    if drip.rays.ready(pack, sky) {
-        if !s.dark {
-            s.dark = true
-            drip.rays.darken(mut sky)
-        }
-        if k < 5u32 {
-            drip.rays.light(mut sky, s.lamps)
-            let n = drip.rays.frames(pack, k).to_f32()
-            // The crown's orbit is a loop. The others swing out and back.
-            let rate = if k == drip.rays.CROWN { 34.0 } else if p == 5u32 { 9.0 } else if p == 6u32 { 16.0 + 44.0 * s.cracks } else if k == drip.rays.WORD { 10.0 } else { 20.0 }
-            s.orbit += dt * rate + (if kick && p == 4u32 { 1.5 } else { 0.0 })
-            let i = if k == drip.rays.CROWN {
-                while s.orbit >= n { s.orbit -= n }
-                s.orbit
-            } else if n > 1.5 {
-                while s.orbit >= n * 2.0 - 2.0 { s.orbit -= n * 2.0 - 2.0 }
-                if s.orbit < n { s.orbit } else { n * 2.0 - 2.0 - s.orbit }
-            } else { 0.0 }
-            s.at = drip.rays.find(pack, k, i.to_u32())
-        } else {
-            let key = s.lamps.key
-            let rim = s.lamps.rim
-            s.scene.move_on(dt, key, rim, ax)
-        }
+    if !s.dark {
+        s.dark = true
+        drip.sky.darken(mut sky)
     }
     // The kick is felt: everything drops a few pixels and comes back.
-    s.shift = (s.lamps.key * s.lamps.key * 7.0).to_i32() + (if p == 7u32 { LOW } else { 0 })
+    // On the last screen what is traced hangs lower still, clear of the headlines.
+    let down = s.lamps.key * s.lamps.key * 7.0 + (if p != 7u32 { 0.0 } else if k == CROWN { 52.0 } else { 44.0 })
+    let lights = s.turn + s.lean
+    s.round += dt * (if k == CROWN { 1.1 } else if p == 5u32 { 0.35 } else if p == 6u32 { 0.6 + 2.4 * s.cracks } else { 0.8 }) + (if kick && p == 4u32 { 0.06 } else { 0.0 })
+    if s.round > 6.2831853 { s.round -= 6.2831853 }
+    if k == FLIGHT {
+        let key = s.lamps.key
+        let rim = s.lamps.rim
+        s.scene.move_on(dt, key, rim, ax)
+    } else {
+        drip.sky.light(mut sky, s.lamps)
+        if k == DROP || k == MACRO {
+            if k == DROP { s.forms.look(0.0, 1.35, 7.2, 0.98, 2.35, lights, down) } else { s.forms.look(0.42, 0.62, 3.75, 1.55, 1.75, lights, down) }
+            s.forms.drop(s.lamps.key * 0.045)
+        } else if k == FROZEN {
+            s.forms.look(s.round, 2.2, 8.6, 3.0, 1.75, lights, down)
+            s.forms.frozen()
+        } else if k == CROWN {
+            s.forms.look(s.round, 3.3, 7.2, 0.98, 2.30, lights, down)
+            s.forms.crown()
+        } else {
+            // The word turns and the lamps stay where they are.
+            let a = s.spin()
+            s.forms.look(a, 1.05, 7.2, 0.66, 1.84, lights - a * 40.743665, down)
+        }
+    }
 
     if p == 6u32 { s.cracks = std.f32.min(s.cracks + dt * 0.66, 1.0) }
+    s.last = if p == 7u32 { s.last + dt } else { 0.0 }
     if p == 7u32 {
         if s.slam == 0u32 {
             s.white = 1.0
@@ -199,6 +212,12 @@ pub fn Show.update(mut s: Show, h: drip.link.Heard, f: drip.Finger, ax: f32, ay:
     s.gain = if p == 0u32 { s.fade * s.fade } else { 1.0 }
 
     if p == 4u32 { s.pour(ax, dt) }
+}
+
+/// The word's angle: once all the way round in the three bars it has, facing you as it comes and again as it goes.
+fn Show.spin(s: Show) -> f32 {
+    let x = std.f32.min(s.last / 4.75, 1.0)
+    6.2831853 * x * x * (3.0 - 2.0 * x)
 }
 
 /// Rain leans with the board.
@@ -230,11 +249,11 @@ const CAPTION: [[u8; 16]; 19] = [
 const CAPTION_LEN: [u32; 19] = [0, 16, 11, 15, 16, 6, 14, 0, 13, 15, 16, 7, 11, 12, 0, 0, 0, 0, 0]
 
 @overflow(wrap)
-pub fn Show.draw(s: Show, mut ink: [u8], top: i32, tables: [u32], art: [u8], pack: [u32], sky: [u8]) {
+pub fn Show.draw(s: Show, mut ink: [u8], top: i32, tables: [u32], art: [u8], sky: [u8]) {
     let p = s.phase
-    if s.shot == 9u32 { s.scene.draw(mut ink, top) }
-    else if drip.rays.ready(pack, sky) && s.at != 0u32 {
-        drip.rays.draw(mut ink, top, pack, sky, s.at, (s.turn + s.lean).to_i32().to_u32(), s.shift, (s.jolt * 4.4 - 0.4).to_i32(), s.luck)
+    if s.shot == FLIGHT { s.scene.draw(mut ink, top) } else {
+        if s.shot == WORD { drip.word.draw(s.forms, mut ink, top, art, sky) } else { s.forms.draw(mut ink, top, sky) }
+        tear(mut ink, top, (s.jolt * 4.4 - 0.4).to_i32(), s.luck)
     }
 
     if p == 4u32 { drip.gfx.streaks(mut ink, top, s.streaks[0..DROPS], s.slant) }
@@ -275,11 +294,32 @@ pub fn Show.draw(s: Show, mut ink: [u8], top: i32, tables: [u32], art: [u8], pac
     if left > 0 { drip.gfx.wash(mut ink, top, tables, drip.gfx.BONE, left) }
 }
 
-/// How far down the last screen sits, headlines and all: as much dark above it as below.
+/// How far down the last screen's headlines sit.
 const LOW: i32 = 20
 const CHANT: [u8; 36] = b"NO-GC       ZERO-UNSAFE PROVED-SAFE "
 const CHANT_LEN: [u32; 3] = [5, 11, 11]
 const RAYS: [[i8; 2]; 12] = [[127, 8], [112, 60], [70, 106], [12, 126], [-40, 120], [-90, 90], [-120, 40], [-126, -14], [-96, -82], [-30, -123], [44, -119], [104, -72]]
+
+/// Some bands of eight rows jump sideways, up to `pull` times twelve pixels. `luck` picks which.
+@overflow(wrap)
+fn tear(mut ink: [u8], top: i32, pull: i32, luck: u32) {
+    if pull <= 0 { return }
+    let row: i32 = 0
+    while row < 16 {
+        let chance = (((row + top).to_u32() >> 3u32) + luck) * 2654435761u32
+        let jump = (((chance >> 20u32) & 7u32).to_i32() - 3) * pull * 4
+        if (chance >> 28u32) < 7u32 && jump != 0 {
+            let line: [u8; 368] = [0; 368]
+            let a = (row * 368).to_u32().to_u64()
+            let n = (368 - jump.abs()).to_u32().to_u64()
+            let to = drip.gfx.imax(jump, 0).to_u32().to_u64()
+            let from = a + drip.gfx.imax(-jump, 0).to_u32().to_u64()
+            let _ = std.slice.copy_from(mut line[to..to + n], ink[from..from + n])
+            let _ = std.slice.copy_from(mut ink[a..a + 368], line[0..368])
+        }
+        row += 1
+    }
+}
 
 /// The glass between you and it gives way: twelve crooked rays, tied together by broken rings.
 @inline(never)
@@ -309,13 +349,4 @@ fn joint(i: u32, k: i32) -> (i32, i32) {
     let ux = RAYS[i][0].to_i32()
     let uy = RAYS[i][1].to_i32()
     ((206 << 4i32) + ((ux * r - uy * bend) >> 3i32), (196 << 4i32) + ((uy * r + ux * bend) >> 3i32))
-}
-
-/// One layer of the show as it stands, for the console's "layers".
-@export("drip_layer")
-pub fn drip_layer(app: drip.App, which: u32, top: i32, mut ink: [u8], art: [u8], pack: [u32], sky: [u8]) {
-    if ink.len() != 5888 { return }
-    if which < 5u32 && drip.rays.ready(pack, sky) { drip.rays.draw(mut ink, top, pack, sky, drip.rays.find(pack, which, 5u32), 30u32, 0, 0, 0u32) }
-    if which == 5u32 { app.show.scene.draw(mut ink, top) }
-    if which == 6u32 { drip.gfx.streaks(mut ink, top, app.show.streaks[0..DROPS], app.show.slant) }
 }

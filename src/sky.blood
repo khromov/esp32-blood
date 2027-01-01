@@ -1,0 +1,73 @@
+/// The light in the show: a sky with four lamps in it, each as bright as the drum it belongs to. What is traced looks up
+/// here where its mirrored rays end. Only the upper half exists: the floor sends the rest back up.
+namespace drip.sky
+
+pub const SIZE: u64 = 16384   // 64 latitudes, from straight up to the horizon, of 256 longitudes
+
+/// The lamps, each as bright as the drum it belongs to: 0 to 1.
+@repr(C) @derive(Copy)
+pub struct Lamps { pub key: f32, pub rim: f32, pub low: f32, pub tick: f32, pub flash: f32 }
+
+/// A soft-edged rectangle of light. Only its edges have to be worked out; between them a row is one brightness.
+@overflow(wrap)
+fn lamp(mut sky: [u8], u0: i32, u1: i32, v0: i32, v1: i32, edge: i32, bright: f32, floor: f32) {
+    let top = std.f32.clamp(bright, 0.0, 255.0).to_i32()
+    // In 1/65536, so that no pixel needs a division.
+    let part = top * 65536 / (edge * edge)
+    let v = v0
+    while v < v1 {
+        let ev = drip.gfx.imin(drip.gfx.imin(v - v0 + 1, v1 - v), edge)
+        let row = (v * 256).to_u32()
+        let under = glow(v, floor)
+        let e: i32 = 1
+        while e < edge {
+            let c = drip.gfx.imin(under + ((part * (e * ev)) >> 16i32), 255).to_u8()
+            sky[row + (u0 + e - 1).to_u32()] = c
+            sky[row + (u1 - e).to_u32()] = c
+            e += 1
+        }
+        let a = row + (u0 + edge - 1).to_u32()
+        let b = row + (u1 - edge + 1).to_u32()
+        fill(mut sky[a.to_u64()..b.to_u64()], drip.gfx.imin(under + ((part * (edge * ev)) >> 16i32), 255).to_u8())
+        v += 1
+    }
+}
+
+/// The dark between the lamps: a low red horizon.
+@overflow(wrap)
+fn glow(v: i32, bright: f32) -> i32 {
+    let far = if v > 63 { v - 63 } else { 63 - v }
+    ((drip.gfx.imax(12 - far, 0)).to_f32() * bright).to_i32() + drip.gfx.imax(8 - (v >> 3i32), 0)
+}
+
+@overflow(wrap)
+pub fn light(mut sky: [u8], l: Lamps) {
+    if sky.len() != SIZE { return }
+    let low = 2.0 + l.low * 9.0
+    let v: i32 = 44
+    // The horizon breathes with the bass; the rest of the dark was set when the show began.
+    while v < 64 {
+        let g = (glow(v, low) + (l.flash * 120.0).to_i32()).to_u8()
+        let a = (v * 256).to_u64()
+        fill(mut sky[a..a + 256], g)
+        v += 1
+    }
+    lamp(mut sky, 78, 114, 14, 60, 6, 120.0 + l.key * 135.0 + l.flash * 255.0, low)
+    lamp(mut sky, 164, 182, 6, 64, 4, 60.0 + l.rim * 195.0 + l.flash * 255.0, low)
+    lamp(mut sky, 18, 52, 28, 44, 5, 40.0 + l.tick * 190.0 + l.flash * 200.0, low)
+    lamp(mut sky, 206, 246, 40, 54, 5, 50.0 + l.low * 120.0 + l.flash * 200.0, low)
+}
+
+fn fill(mut to: [u8], v: u8) { for p in mut to { p = v } }
+
+/// The parts of the sky that never change.
+@overflow(wrap)
+pub fn darken(mut sky: [u8]) {
+    if sky.len() != SIZE { return }
+    let v: i32 = 0
+    while v < 64 {
+        let a = (v * 256).to_u64()
+        fill(mut sky[a..a + 256], glow(v, 2.0).to_u8())
+        v += 1
+    }
+}

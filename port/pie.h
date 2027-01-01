@@ -285,3 +285,17 @@ PIE_INLINE int pie_spread(U32 a, U64 as, U32 b, U64 bs, U32 to, U32 part) {
       : "+r"(p), "+r"(q), "+r"(o), "+r"(one) : "r"(first), "r"(15), "r"(2), "r"(weight), "r"(weight + 1), "r"(1), "r"(11) : "memory");
   return 1;
 }
+
+/* ---- forms.between: the average of two rows, 368 apart from the one between them ----
+   (a & b) + ((a ^ b) >> 1), 16 pixels at once: the sum itself would not fit a byte. */
+PIE_INLINE int pie_between(U32 rows) {
+  const PieMut *m = PIE_MUT(rows);
+  if (m->len < 736 || !PIE_ALIGNED(m->at)) return 0;
+  const uint8_t *a = BLOOD_FROM_WASM(m->at), *b = m->len < 1104 ? a : a + 736, one = 1;
+  uint8_t *to = (uint8_t *)a + 368;
+  __asm__ volatile(
+      "ssai 1\n ee.vldbc.8 q7, %3\n ee.vld.128.ip q0, %0, 16\n loopnez %4, 1f\n"
+      "ee.vld.128.ip q1, %1, 16\n nop\n ee.xorq q2, q0, q1\n ee.andq q3, q0, q1\n ee.vmul.u8 q2, q2, q7\n ee.vld.128.ip q0, %0, 16\n ee.vadds.s8 q2, q2, q3\n"
+      "ee.vst.128.ip q2, %2, 16\n 1:" : "+r"(a), "+r"(b), "+r"(to) : "r"(&one), "r"(23), "m"(one) : "memory");
+  return 1;
+}

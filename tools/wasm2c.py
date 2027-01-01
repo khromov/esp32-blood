@@ -7,12 +7,13 @@ usage: wasm2c.py W2C2 IN.wasm OUTDIR
 - every Blood trap goes to `blood_trap(name, id)` and never returns
 - functions named in HOT are placed in internal RAM
 - functions named in PIE are done by the vector unit: port/pie.h
+- functions named in INLINE become a few instructions where they are called: port/port.h
 """
 import re, subprocess, sys
 from pathlib import Path
 
 w2c2, wasm, out = str(Path(sys.argv[1]).resolve()), Path(sys.argv[2]), Path(sys.argv[3])
-HOT = re.compile(r"drip_(gfx|dither|draw|spi_|synth|audio_block|panel_(dma_isr|te_isr|send|passed|scan|kick|window)|(beat|vessel|hear|air|show|trace|rays)_\w*(draw|row|sparks|tone|weather|crack|joint|scene|ball|ground|spread|seen|trace_row|layer))")
+HOT = re.compile(r"drip_(gfx|dither|draw|spi_|synth|audio_block|panel_(dma_isr|te_isr|send|passed|scan|kick|window)|word_(pass|beyond)|(beat|vessel|hear|air|show|trace)_\w*(draw|row|sparks|tone|weather|crack|joint|scene|ball|ground|spread|seen))")
 # Called once a strip or less: these can run from flash, and the radios need the room. They are `@inline(never)` in Blood:
 # inlined into a HOT caller they would land in internal RAM after all, and add their stack frames to its own.
 COLD = ("Beat_draw", "Air_draw", "Hear_draw", "Show_crack", "gfx_frame", "gfx_screens", "gfx_palette", "spi_init")
@@ -23,7 +24,9 @@ COLD = ("Beat_draw", "Air_draw", "Hear_draw", "Show_crack", "gfx_frame", "gfx_sc
 # a `mut` slice one address, of those two. A private Blood function has to be @inline(never), or there is nothing to
 # replace, and in src/kernels.blood, so that no argument is left out.
 PIE = {"drip_dither": "pie_dither", "gfx_screen_row": "pie_screen_row", "gfx_grain_row": "pie_grain_row", "gfx_mix_rows": "pie_mix_rows",
-       "gfx_sprite_rows": "pie_sprite_rows", "trace_spread": "pie_spread"}
+       "gfx_sprite_rows": "pie_sprite_rows", "trace_spread": "pie_spread", "forms_between": "pie_between"}
+# Blood function of numbers only -> the C function in port/port.h that stands in at every call. It has to be @inline(never).
+INLINE = {"fast_rsqrt": "fpu_rsqrt", "fast_over": "fpu_over"}
 
 
 def leb(b, i):
@@ -117,7 +120,7 @@ for sym, esc in re.findall(rf"\b({module}Export\d+_(\w+))\(", head):
     exports.append((sym, plain(esc)))
 exports = sorted(set(exports), key=lambda e: e[1])
 
-protos, traps, hot, cold, pie, pairs = [], 0, 0, set(), set(), []
+protos, traps, hot, cold, pie, pairs, calls = [], 0, 0, set(), set(), [], {}
 pat = re.compile(r"^((?:void|U32|U64|F32|F64) f(\d+)\([^)]*\)) \{\n(.*?)^\}", re.M | re.S)
 
 
@@ -142,6 +145,10 @@ def fix(m):
         body = "  return 0;\n" if sig.startswith("U32") else ""
     elif re.search(r"UNREACHABLE;\n\s*L0:;\n$", body) and "goto L0;" not in body:
         attr += " __attribute__((noreturn,cold,noinline))"
+    elif simple := next((k for k in INLINE if name.endswith(k)), None):
+        args = re.findall(r"\bl\d+\b", sig)
+        calls[simple] = f"#define f{idx}(instance, {', '.join(args)}) {INLINE[simple]}({', '.join(args)})"
+        return ""
     elif kernel := next((k for k in PIE if name.endswith(k)), None) if "drip_keep" not in name else None:
         pie.add(kernel)
         args = re.findall(r"\bl\d+\b", sig)
@@ -167,7 +174,7 @@ src = pat.sub(fix, src)
 src, n = re.subn(r"^(wasmFuncExport \w+FuncExports)\[\d+\] = \{.*?^\};", r"\1[1] = {{0}};", src, flags=re.M | re.S)
 assert n == 1, "w2c2 writes its table of exports in another way now"
 at = src.index("\n", src.index('#include "blood.h"')) + 1
-src = src[:at] + "\n".join(protos) + "\n" + src[at:]
+src = src[:at] + "\n".join(protos) + "\n" + "\n".join(calls.values()) + "\n" + src[at:]
 (out / "blood.c").write_text(src)
 (out / "blood.h").write_text(head)
 
@@ -186,6 +193,6 @@ if lost:
     sys.exit(f"inlined, so probably in internal RAM now: {lost}. Mark them @inline(never), or take them out of COLD")
 if copies := [n for n in fn.values() if "drip_keep" not in n and any(k in n and not re.sub(r"\$[0-9a-f]{32}$", "", n).replace(".", "_").endswith(k) for k in PIE)]:
     sys.exit(f"LLVM made a copy of a function that has a vector kernel, and calls that instead: {copies}")
-if lost := [k for k in PIE if k not in pie]:
-    sys.exit(f"no such function any more, so nothing runs on the vector unit for: {lost}. Inlined or renamed?")
+if lost := [k for k in PIE if k not in pie] + [k for k in INLINE if k not in calls]:
+    sys.exit(f"no such function any more, so the chip's own instructions are not used for: {lost}. Inlined or renamed?")
 print(f"blood.c: {end} bytes of RAM; {len(protos)} functions, {hot} in internal RAM, {len(pie)} vector kernels, {len(exports)} exports, {len(imports)} imports")

@@ -1,0 +1,23 @@
+/// Two estimates that ray tracers live on, good to about a thousandth. A call on the chip is a few steps of its floating
+/// point unit, which has instructions for them: INLINE in tools/wasm2c.py puts those in place of these bodies.
+namespace drip.fast
+
+/// 1 / sqrt(x) for x above 0: a good guess from the float's own bits, then one step of Newton.
+@inline(never)
+@overflow(wrap)
+pub fn rsqrt(x: f32) -> f32 {
+    let g = std.f32.from_bits(0x5f37_59dfu32 - (std.f32.to_bits(x) >> 1u32))
+    g * (1.5 - 0.5 * x * g * g)
+}
+
+/// 1 / x for x above 0.
+@inline(never)
+@overflow(wrap)
+pub fn over(x: f32) -> f32 {
+    let g = std.f32.from_bits(0x7ef3_11c7u32 - std.f32.to_bits(x))
+    let h = g * (2.0 - x * g)
+    h * (2.0 - x * h)
+}
+
+@inline(always)
+pub fn root(x: f32) -> f32 { if x <= 0.0 { 0.0 } else { x * rsqrt(x) } }

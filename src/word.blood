@@ -1,0 +1,229 @@
+/// The word as a solid: BLOOD, 0.42 deep with rounded edges, standing on the wet floor and turning all the way round.
+///
+/// A ray enters the slab the word is cut from. Where it meets a letter's face, that is that. Between letters it goes on
+/// inside the slab to the next ink in that row of the word, which a word of bits finds in one step, and lands on a side.
+/// Every cell of the word knows which way its edge faces, so there are 129 ways a surface can face, and light is worked
+/// out once for each in a strip.
+namespace drip.word
+
+const WIDE: i32 = 236
+const TALL: i32 = 88
+const CELLS: f32 = 48.780488     // to a unit
+const HALF: f32 = 2.419          // half its width
+const DEEP: f32 = 0.21           // and half its depth
+const FOOT: f32 = 0.03           // it floats by this much
+
+/// Sine and cosine for 32 directions.
+const ROUND: [f32; 32] = [
+    1.0, 0.98078528, 0.92387953, 0.8314696, 0.70710678, 0.55557023, 0.38268343, 0.19509032, 0.0, -0.19509032, -0.38268343, -0.55557023,
+    -0.70710678, -0.8314696, -0.92387953, -0.98078528, -1.0, -0.98078528, -0.92387953, -0.8314696, -0.70710678, -0.55557023, -0.38268343, -0.19509032,
+    0.0, 0.19509032, 0.38268343, 0.55557023, 0.70710678, 0.8314696, 0.92387953, 0.98078528]
+/// How far a cell's surface leans out of the face: three steps over the rounded edge, and the side.
+const LEAN: [f32; 4] = [0.25, 0.55, 0.86, 1.0]
+const FACE: [f32; 4] = [0.968, 0.835, 0.510, 0.0]
+
+/// One strip, as `drip.forms` sees it.
+@overflow(wrap)
+pub fn draw(s: drip.forms.Forms, mut ink: [u8], top: i32, art: [u8], sky: [u8]) {
+    if ink.len() != 5888 || sky.len() != drip.sky.SIZE { return }
+    pass(s, mut ink, top, art, sky, true)
+    pass(s, mut ink, top, art, sky, false)
+    let r: i32 = 0
+    while r < 15 {
+        let a = (r * 368).to_u64()
+        drip.forms.between(mut ink[a..a + 1104 - (if r == 14 { 368u64 } else { 0u64 })])
+        r += 2
+    }
+}
+
+/// The word, or its image in the floor.
+@overflow(wrap)
+fn pass(s: drip.forms.Forms, mut ink: [u8], top: i32, art: [u8], sky: [u8], image: bool) {
+    // The part of the picture it can be in: its eight corners.
+    let x0: f32 = 999.0
+    let x1: f32 = -999.0
+    let y0: f32 = 999.0
+    let y1: f32 = -999.0
+    for i in 0..8u32 {
+        let y: f32 = if i & 4u32 == 0u32 { FOOT } else { FOOT + 1.81 }
+        let (px, py, _) = s.place(if i & 1u32 == 0u32 { -HALF } else { HALF }, if image { -y } else { y }, if i & 2u32 == 0u32 { -DEEP } else { DEEP })
+        x0 = std.f32.min(x0, px)
+        x1 = std.f32.max(x1, px)
+        y0 = std.f32.min(y0, py)
+        y1 = std.f32.max(y1, py)
+    }
+    if y1 < top.to_f32() || y0 > (top + 16).to_f32() { return }
+    let left = drip.gfx.imax(x0.to_i32(), 0)
+    let right = drip.gfx.imin(x1.to_i32() + 1, 368)
+    let solid: [u8] = art[drip.art.SOLID.to_u64()..drip.art.SOLID.to_u64() + 20768]
+    let bits: [u8] = art[drip.art.SOLID_INK.to_u64()..drip.art.SOLID_INK.to_u64() + 2816]
+    let light: [drip.forms.Place; 128] = [drip.forms.Place { at: 0, light: 0 }; 128]
+    // What each way of facing shows: looked up again every 4 columns, and its light worked out once. `seen` is when.
+    // Flat, which is 128, has the place of 0: nothing faces that way.
+    let tone: [u8; 128] = [0; 128]
+    let seen: [u8; 128] = [0; 128]
+    let ey = if image { -s.ey } else { s.ey }
+    // Which face is towards the eye.
+    let front: f32 = if s.ez < 0.0 { -1.0 } else { 1.0 }
+    let (vx, vy, vz, down) = s.view(top + 7, image)
+    let dim: f32 = if image { 0.2 + 0.42 * (1.0 - down) * (1.0 - down) * (1.0 - down) } else { 1.0 }
+    // The eye looks level and the picture is shifted instead: then a column of pixels is one line on the floor plan, and
+    // only how fast it climbs is different from row to row.
+    let (dx0, dy0, dz0) = s.ray(223 + s.down.to_i32(), image)
+    let (_, dy1, _) = s.ray(224 + s.down.to_i32(), image)
+    let slope = (dy0 - dy1) * CELLS
+    let v0 = TALL.to_f32() - (ey - FOOT) * CELLS + 8.0
+    let first = -dy0 * CELLS + slope * (top.to_f32() - 223.0 - s.down)
+    // The ink just left of here in each row, to soften where the word begins and ends.
+    let was: [u32; 8] = [0; 8]
+    // The image is dim and soft: two columns and two rows at a time will do.
+    let step: i32 = if image { 2 } else { 1 }
+    let hop = step.to_u32()
+    let i = left & -step
+    while i <= right && i < 368 {
+        let x = i.to_f32() - 183.5
+        let dx = dx0 + s.rx * x
+        let dz = dz0 + s.rz * x
+        let ix = part(dx)
+        let iz = part(dz)
+        // In and out of the slab, by its faces and by its ends.
+        let za = (-DEEP - s.ez) * iz
+        let zb = (DEEP - s.ez) * iz
+        let xa = (-HALF - s.ex) * ix
+        let xb = (HALF - s.ex) * ix
+        let in_z = least(za, zb)
+        let in_x = least(xa, xb)
+        let t0 = most(in_z, in_x)
+        let t1 = least(most(za, zb), most(xa, xb))
+        let meets = t0 < t1 && t0 > 0.0
+        let u0 = (s.ex + HALF) * CELLS
+        let us = dx * CELLS
+        let c = drip.gfx.imin(drip.gfx.imax((u0 + us * t0).to_i32(), 0), WIDE - 1)
+        let z = s.ez + dz * t0
+        let by_face = in_z >= in_x
+        // Towards the side of the picture a mirror shows the sky from a little further round.
+        let block = (i >> 2i32).to_u32() + 1
+        let aside = (4220 - (i & -4) * 23).to_u32()
+        // Down the column in 65536ths of a cell: the row of the word, and how much of it every second pixel row is.
+        let v = ((v0 + first * t0) * 65536.0).to_i32()
+        let dv = (slope * 2.0 * t0 * 65536.0).to_i32() * step
+        let at = i.to_u32()
+        let k: u32 = 0
+        while k < 8u32 {
+            let now: u32 = 0
+            let r = (v >> 16i32) - 8
+            if meets && r >= 0 && r < TALL {
+                let what = solid[(r * WIDE + c).to_u32()].to_u32()
+                if what == 0u32 { what = beyond(solid, bits, u0, us, ix, v0, first + slope * 2.0 * k.to_f32(), s.ez, dz, t1, c, r) } else if !by_face { what = side(what, z) }
+                if what != 0u32 {
+                    let w = what & 127u32
+                    if seen[w].to_u32() != block {
+                        if seen[w] == 0 { light[w] = facing(what, front, vx, vy, vz, dim, s.turn) }
+                        seen[w] = block.to_u8()
+                        tone[w] = drip.forms.glimpse(sky[0..16384], light[w].at + aside, light[w].light).to_u8()
+                    }
+                    now = tone[w].to_u32() | 256u32
+                }
+            }
+            let old = was[k]
+            if (now | old) != 0u32 {
+                // Half a pixel where it begins, and half a one after its end.
+                let it = if old == 0u32 { (now & 255u32) >> 1u32 } else if now == 0u32 { (old & 255u32) >> 1u32 } else { now & 255u32 }
+                ink[at] = it.to_u8()
+                if image {
+                    ink[at + 1] = it.to_u8()
+                    ink[at + 736] = it.to_u8()
+                    ink[at + 737] = it.to_u8()
+                }
+                was[k] = now
+            }
+            v += dv
+            at += 736 * hop
+            k += hop
+        }
+        i += step
+    }
+}
+
+/// The light on a surface that faces way `w`: flat is 128, the rest a direction and how far it leans.
+@overflow(wrap)
+fn facing(w: u32, front: f32, vx: f32, vy: f32, vz: f32, dim: f32, turn: f32) -> drip.forms.Place {
+    let d = ((w - 1) >> 2u32) & 31u32
+    let l = (w - 1) & 3u32
+    let out: f32 = if w == 128u32 { 0.0 } else { LEAN[l] }
+    let face: f32 = if w == 128u32 { 1.0 } else { FACE[l] }
+    let nx = ROUND[d] * out
+    // Rows of the word count downwards.
+    let ny = -ROUND[(d + 24) & 31u32] * out
+    let nz = front * face
+    // Never quite edge on: a line of light a pixel wide only flickers.
+    drip.forms.pack(drip.forms.shine(nx, ny, nz, vx, vy, vz, most(-(nx * vx + ny * vy + nz * vz), 0.14), 0.2, dim, turn))
+}
+
+/// What a ray lands on that found no ink where it came in, at column c and row r0: 0 for nothing. `u` and `v` are cells
+/// across and down (8 more, so that they round one way), each so much at t = 0 and so much more for every t.
+@overflow(wrap)
+fn beyond(solid: [u8], bits: [u8], u0: f32, us: f32, per: f32, v0: f32, vs: f32, z0: f32, zs: f32, t1: f32, c0: i32, r0: i32) -> u32 {
+    let c = c0
+    let r = r0
+    let each = per * 0.0205
+    let tries: i32 = 0
+    while tries < 5 {
+        if r < 0 || r >= TALL { return 0u32 }
+        let n = if us > 0.0 { after(bits, r, c) } else { before(bits, r, c) }
+        if n < 0 { return 0u32 }
+        // The near wall of that cell.
+        let t = ((if us > 0.0 { n } else { n + 1 }).to_f32() - u0) * each
+        if t > t1 { return 0u32 }
+        c = n
+        r = (v0 + vs * t).to_i32() - 8
+        if r >= 0 && r < TALL {
+            let w = solid[(r * WIDE + c).to_u32()].to_u32()
+            if w != 0u32 { return side(w, z0 + zs * t) }
+        }
+        tries += 1
+    }
+    0u32
+}
+
+/// A side: the way the cell's edge faces, and close to either face already leaning over to it.
+@inline(always)
+@overflow(wrap)
+fn side(w: u32, z: f32) -> u32 {
+    let d = if w == 128u32 { 0u32 } else { (w - 1) & 0x7cu32 }
+    1 + d + (if DEEP - z.abs() < 0.03 { 2u32 } else { 3u32 })
+}
+
+/// The next cell with ink right of c in row r, or -1.
+@inline(always)
+@overflow(wrap)
+fn after(bits: [u8], r: i32, c: i32) -> i32 {
+    let i = (c + 1).to_u32()
+    while i < 256u32 {
+        let w = drip.gfx.get4(bits, r.to_u32() * 32 + (i >> 5u32) * 4) >> (i & 31u32)
+        if w != 0u32 { return (i + w.trailing_zeros()).to_i32() }
+        i = (i | 31u32) + 1
+    }
+    -1
+}
+
+/// And left of it.
+@inline(always)
+@overflow(wrap)
+fn before(bits: [u8], r: i32, c: i32) -> i32 {
+    let i = c - 1
+    while i >= 0 {
+        let w = drip.gfx.get4(bits, r.to_u32() * 32 + (i.to_u32() >> 5u32) * 4) << (31u32 - (i.to_u32() & 31u32))
+        if w != 0u32 { return i - w.leading_zeros().to_i32() }
+        i = (i & -32) - 1
+    }
+    -1
+}
+
+/// One over x, whichever side of 0 it is on.
+@inline(always)
+fn part(x: f32) -> f32 { if x >= 0.0 { drip.fast.over(x + 0.00001) } else { -drip.fast.over(0.00001 - x) } }
+@inline(always)
+fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }

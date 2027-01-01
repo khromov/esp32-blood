@@ -35,28 +35,9 @@ pub struct Scene {
     flown_z: f32
 }
 
-/// 1 / sqrt(x) within 0.1%: a good guess from the float's own bits, then one step of Newton.
+/// One over x, whichever side of 0 it is on.
 @inline(always)
-@overflow(wrap)
-fn rsqrt(x: f32) -> f32 {
-    let g = std.f32.from_bits(0x5f37_59dfu32 - (std.f32.to_bits(x) >> 1u32))
-    g * (1.5 - 0.5 * x * g * g)
-}
-
-@inline(always)
-fn root(x: f32) -> f32 { if x <= 0.0 { 0.0 } else { x * rsqrt(x) } }
-
-/// One over x: twice as fast as a division here.
-@inline(always)
-fn over(x: f32) -> f32 {
-    if x > 0.0 {
-        let q = rsqrt(x)
-        q * q
-    } else {
-        let q = rsqrt(0.0 - x)
-        -(q * q)
-    }
-}
+fn over(x: f32) -> f32 { if x > 0.0 { drip.fast.over(x) } else { -drip.fast.over(0.0 - x) } }
 
 /// Squares a second: two to a beat of the song, so the floor lies the same way on every beat.
 const SPEED: f32 = 5.0
@@ -192,7 +173,7 @@ fn Scene.row(s: Scene, mut to: [u8], y: i32) -> bool {
         any = true
         s.ground(mut to, dx, dy, dz)
         // The floor is a mirror: the same balls, upside down below it, seen as clearly as the angle allows.
-        let slope = -dy * rsqrt(dx * dx + dy * dy + dz * dz)
+        let slope = -dy * drip.fast.rsqrt(dx * dx + dy * dy + dz * dz)
         let clear = 0.24 + 0.62 * (1.0 - slope) * (1.0 - slope)
         for b in s.balls { let _ = s.ball(mut to, Ball { y: -b.y, ..b }, dx, dy, dz, clear) }
     }
@@ -238,7 +219,7 @@ fn Scene.ball(s: Scene, mut to: [u8], b: Ball, dx: f32, dy: f32, dz: f32, clear:
     let qc = b0 * b0 - c0 * a0
     let q = qb * qb - qa * qc
     if q <= 0.0 || qa >= 0.0 || b0 > 0.0 { return false }
-    let w = root(q)
+    let w = drip.fast.root(q)
     let inv = 1.0 / qa
     let x0 = drip.gfx.imax(((-qb + w) * inv + 92.0).to_i32() + 1, 0)
     let x1 = drip.gfx.imin(((-qb - w) * inv + 92.0).to_i32(), COLS - 1)
@@ -280,9 +261,9 @@ fn lay(mut to: [u8], at: u32, v: f32, keep: f32, cover: f32) {
 /// The light a ray (rx, ry, rz) brings back from a ball: its own dull red, and what it mirrors.
 @inline(always)
 fn Scene.shine(s: Scene, b: Ball, ox: f32, oy: f32, oz: f32, rx: f32, ry: f32, rz: f32, aa: f32, bb: f32, disc: f32, dim: bool) -> f32 {
-    let ia = rsqrt(aa)
+    let ia = drip.fast.rsqrt(aa)
     // Where the ray lands, from the ball's centre, and which way the surface faces there.
-    let t = -(bb + root(disc)) * ia * ia
+    let t = -(bb + drip.fast.root(disc)) * ia * ia
     let qx = ox + rx * t
     let qy = oy + ry * t
     let qz = oz + rz * t
@@ -318,7 +299,7 @@ fn Scene.seen(s: Scene, px: f32, py: f32, pz: f32, mx: f32, my: f32, mz: f32) ->
             let c = ox * ox + oy * oy + oz * oz - b.r2
             let d = h * h - c
             if d > 0.0 && c > 0.02 {
-                let t = -h - root(d)
+                let t = -h - drip.fast.root(d)
                 if t < best {
                     best = t
                     // Its shade there: how much it faces up and towards the light.

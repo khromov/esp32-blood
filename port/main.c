@@ -7,7 +7,6 @@
 #include "driver/i2s_std.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
-#include "esp_partition.h"
 #include "esp_random.h"
 #include "esp_intr_alloc.h"
 #include "esp_private/gdma.h"
@@ -91,32 +90,15 @@ uint32_t hw_i2c_read(uint32_t a, uint32_t r, uint32_t out, uint32_t n) {
 /* ---- the app's memory: internal RAM for what every pixel or sample touches ---- */
 extern const uint8_t assets_start[], assets_end[];
 #define ART BLOOD_TO_WASM(assets_start), (U32)(assets_end - assets_start)
-static uint8_t app[17 * 1024 + 256] __attribute__((aligned(16)));
+static uint8_t app[21 * 1024] __attribute__((aligned(16)));
 static uint8_t synth[1024] __attribute__((aligned(16)));
 static DRAM_ATTR uint16_t lut[4096] __attribute__((aligned(16)));
 static DRAM_ATTR uint8_t ink[2][368 * 16] __attribute__((aligned(16)));
 static float *verb, *delay_line; /* PSRAM: read and written in order, so the cache hides it */
 
-/* ---- the baked rays, read straight from their flash partition, and the sky they end in ---- */
-static const uint32_t *rays;
-static uint32_t rays_words;
-/* Set aside for good. It used to be allocated when the show began, and after a wireless scan there was no room left. */
-static DRAM_ATTR uint8_t sky[32768] __attribute__((aligned(16)));
-#define RAYS BLOOD_TO_WASM(rays), rays_words
+/* The show's light. Set aside for good: after a wireless scan there may be no room left. */
+static DRAM_ATTR uint8_t sky[16384] __attribute__((aligned(16)));
 #define SKY BLOOD_TO_WASM(sky), sizeof sky
-static void rays_begin(void) {
-  const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "rays");
-  esp_partition_mmap_handle_t h;
-  const void *at = NULL;
-  uint32_t magic = 0;
-  if (p) esp_partition_read(p, 0, &magic, 4);
-  if (magic != 0x53594152 || esp_partition_mmap(p, 0, p->size, ESP_PARTITION_MMAP_DATA, &at, &h) != ESP_OK) {
-    printf("no baked rays in flash: run make flash-rays\n");
-    rays = hw_page, rays_words = 0;
-    return;
-  }
-  rays = at, rays_words = p->size / 4;
-}
 
 /* ---- touch and motion: one task owns the slow chips ---- */
 static volatile uint32_t touch_word, fake_touch, fake_until;
@@ -261,7 +243,7 @@ static void draw_strips(int core, BloodInstance *in) {
     if (s >= STRIPS) { xSemaphoreGive(strips_free); return; }
     const uint32_t b = s % STRIP_COUNT;
     const uint32_t t0 = hw_micros();
-    drip_draw(in, BLOOD_TO_WASM(app), s * 16, BLOOD_TO_WASM(ink[core]), sizeof ink[core], ART, RAYS, SKY);
+    drip_draw(in, BLOOD_TO_WASM(app), s * 16, BLOOD_TO_WASM(ink[core]), sizeof ink[core], ART, SKY);
     drip_dither(in, BLOOD_TO_WASM(ink[core]), sizeof ink[core] / 4, BLOOD_TO_WASM(lut), 4096, BLOOD_TO_WASM(hw_strips[b]), STRIP_BYTES / 4);
     busy_us[core] += hw_micros() - t0;
     while (__atomic_load_n(&job.turn, __ATOMIC_ACQUIRE) != s) xSemaphoreTake(turn_changed[core], 1);
@@ -282,7 +264,7 @@ static void helper_task(void *arg) {
 
 typedef struct { float dt; uint32_t touch; float ax, ay, az; uint32_t nets, scan, boot; } Input;
 static volatile int want_scene = -1;
-static volatile bool want_shot, shot_ready, want_bench, want_layers, verbose = true;
+static volatile bool want_shot, shot_ready, want_bench, verbose = true;
 static uint16_t *shot;
 
 /* Everything Blood should know, then one step of the app. */
@@ -303,7 +285,7 @@ static void step(float dt) {
     for (int k = 0; k < 512; k++) pcm[k] = mic_ring[(end - 512 + k) & 1023];
     drip_hear(in, BLOOD_TO_WASM(app), BLOOD_TO_WASM(pcm), 512);
   }
-  const uint32_t wants = drip_update(in, BLOOD_TO_WASM(app), BLOOD_TO_WASM(&i), BLOOD_TO_WASM(lut), 4096, RAYS, SKY);
+  const uint32_t wants = drip_update(in, BLOOD_TO_WASM(app), BLOOD_TO_WASM(&i), BLOOD_TO_WASM(lut), 4096, SKY);
   mic_on = wants & 1, air_wanted = wants & 2;
 }
 
@@ -350,18 +332,9 @@ static void frame_task(void *arg) {
       for (int k = 1; k < STACKS; base += stack_bytes[k++]) { int n = 0; while (n < stack_bytes[k] && !base[n]) n++; printf("blood stack %d: %d of %d bytes never used\n", k, n, stack_bytes[k]); }
       want_bench = false, last = 0;
     }
-    if (want_layers) { /* what each layer of the show costs right now, on this core alone */
-      static const char *const name[] = {"drop", "macro", "frozen", "crown", "word", "live", "rain"};
-      for (int k = 0; k < 7; k++) {
-        const uint32_t c0 = esp_cpu_get_cycle_count();
-        for (int s = 0; s < STRIPS; s++) drip_layer(in, BLOOD_TO_WASM(app), k, s * 16, BLOOD_TO_WASM(ink[1]), sizeof ink[1], ART, RAYS, SKY);
-        printf("layer %-6s %6u us\n", name[k], (unsigned)(esp_cpu_get_cycle_count() - c0) / 240);
-      }
-      want_layers = false, last = 0;
-    }
     if (want_shot) {
       for (int s = 0; s < STRIPS; s++) {
-        drip_draw(in, BLOOD_TO_WASM(app), s * 16, BLOOD_TO_WASM(ink[1]), sizeof ink[1], ART, RAYS, SKY);
+        drip_draw(in, BLOOD_TO_WASM(app), s * 16, BLOOD_TO_WASM(ink[1]), sizeof ink[1], ART, SKY);
         drip_dither(in, BLOOD_TO_WASM(ink[1]), sizeof ink[1] / 4, BLOOD_TO_WASM(lut), 4096, BLOOD_TO_WASM((uint8_t *)shot + s * STRIP_BYTES), STRIP_BYTES / 4);
       }
       want_shot = false, shot_ready = true, last = 0;
@@ -396,7 +369,6 @@ static void console_task(void *arg) {
     else if (sscanf(line, "tap %d %d %d", &a, &b, &ms) >= 2) fake_touch = 0x80000000u | a << 16 | b, fake_until = hw_micros() + ms * 1000, fake_on = true;
     else if (!strcmp(line, "boot")) fake_boot = 12;
     else if (!strcmp(line, "bench")) want_bench = true;
-    else if (!strcmp(line, "layers")) want_layers = true;
     else if (!strcmp(line, "quiet")) verbose = false;
     else if (!strcmp(line, "stats")) verbose = true;
     else if (!strcmp(line, "shot")) {
@@ -444,7 +416,6 @@ void app_main(void) {
   usb_serial_jtag_driver_install(&uc);
   printf("\ndrip: up at %u ms, reset reason %d\n", (unsigned)(hw_micros() / 1000), esp_reset_reason());
   blood_begin();
-  rays_begin();
   if (drip_app_size(&at[0]) > sizeof app || drip_audio_size(&at[0]) > sizeof synth) blood_trap("app or synth outgrew its memory", drip_app_size(&at[0]), drip_audio_size(&at[0]));
   delay_line = heap_caps_calloc(16384, sizeof(float), MALLOC_CAP_SPIRAM);
   verb = heap_caps_calloc(8192, sizeof(float), MALLOC_CAP_SPIRAM);

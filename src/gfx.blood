@@ -69,14 +69,16 @@ fn ink_rgb(ink: u32) -> (u32, u32, u32) {
     (r, g, u)
 }
 
-/// Fills the 16 tables. `gain` is brightness out of 256; `flash` pushes the reds up the ramp by that many inks.
+/// Fills the 16 tables. `gain` is brightness out of 256; `flash` pushes the reds up the ramp by that many inks. When
+/// nothing but the flash has changed since the last time, `reds` does only the inks it moves.
 @inline(never)
 @overflow(wrap)
-pub fn palette(mut lut: [u16], gain: u32, flash: u32)
+pub fn palette(mut lut: [u16], gain: u32, flash: u32, reds: bool)
     requires lut.len() == 4096
 {
-    let ink: u32 = 0
-    while ink < 256u32 {
+    let ink: u32 = if reds { 61 } else { 0 }
+    let end: u32 = if reds { 128 } else { 256 }
+    while ink < end {
         let lifted = if ink > 60u32 && ink < 128u32 { std.num.min(ink + flash, 127u32) } else { ink }
         let (r, g, b) = ink_rgb(lifted)
         let r1 = r * gain / 256
@@ -254,14 +256,14 @@ pub fn screen_v(mut ink: [u8], top: i32, x: i32, y: i32, w: i32, h: i32, v: u32,
 
 @inline(always)
 @overflow(wrap)
-fn get4(s: [u8], i: u32) -> u32 {
+pub fn get4(s: [u8], i: u32) -> u32 {
     let b: [u8] = s[i.to_u64()..i.to_u64() + 4]
     b[0].to_u32() | (b[1].to_u32() << 8u32) | (b[2].to_u32() << 16u32) | (b[3].to_u32() << 24u32)
 }
 
 @inline(always)
 @overflow(wrap)
-fn put4(mut s: [u8], i: u32, w: u32) { store4(mut s[i.to_u64()..i.to_u64() + 4], w) }
+pub fn put4(mut s: [u8], i: u32, w: u32) { store4(mut s[i.to_u64()..i.to_u64() + 4], w) }
 
 @inline(always)
 fn store4(mut b: [u8], w: u32)

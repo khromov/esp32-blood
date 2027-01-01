@@ -41,3 +41,7 @@ pub const FOG: u32 = 193584
 pub const GRAIN: u32 = 209968
 /// A torn edge: how many pixels are missing, 0 to 2.
 pub const TEAR: u32 = 214064
+/// The word, 236 x 88: which way each cell of it faces. See tools/assets.py.
+pub const SOLID: u32 = 214576
+/// And where it has ink, a bit a cell: 88 rows of 8 words.
+pub const SOLID_INK: u32 = 235344

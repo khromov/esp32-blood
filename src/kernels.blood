@@ -11,6 +11,8 @@ pub fn drip_keep_grain_row(mut to: [u8], grain: [u8], x: u32, fg: u32) { drip.gf
 pub fn drip_keep_mix_rows(mut ink: [u8], at: u32, art: [u8], from: u32, stride: u32, n: u32, rows: u32, fg: u32, grain: u32, y: u32) { drip.gfx.mix_rows(mut ink, at, art, from, stride, n, rows, fg, grain, y) }
 @export("drip_keep_sprite_rows")
 pub fn drip_keep_sprite_rows(mut ink: [u8], at: u32, art: [u8], from: u32, stride: u32, n: u32, rows: u32) { drip.gfx.sprite_rows(mut ink, at, art, from, stride, n, rows) }
+@export("drip_keep_between")
+pub fn drip_keep_between(mut rows: [u8]) { drip.forms.between(mut rows) }
 @export("drip_keep_spread")
 pub fn drip_keep_spread(a: [u8], b: [u8], mut to: [u8], part: u32) { drip.trace.spread(a, b, mut to, part) }
 

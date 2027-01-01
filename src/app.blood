@@ -107,7 +107,7 @@ pub fn drip_start(mut app: App, mut lut: [u16]) needs { Hw } {
     app.show.start()
     app.shown_flash = 0u32
     app.shown_gain = 256u32
-    drip.gfx.palette(mut lut, 256u32, 0u32)
+    drip.gfx.palette(mut lut, 256u32, 0u32, false)
     drip.link.put(drip.link.COLOR, 128u32)
     app.enter(BEAT)
 }
@@ -131,10 +131,10 @@ pub fn App.go(mut app: App, scene: u32) {
 }
 
 /// What the scene needs from the board: 1 the microphone, 2 wireless scans.
-/// `pack` holds the baked rays, `sky` the light they end in.
+/// `sky` is the show's light.
 @export("drip_update")
 @overflow(wrap)
-pub fn drip_update(mut app: App, in: Input, mut lut: [u16], pack: [u32], mut sky: [u8]) -> u32 needs { Hw } {
+pub fn drip_update(mut app: App, in: Input, mut lut: [u16], mut sky: [u8]) -> u32 needs { Hw } {
     if lut.len() != 4096 { return 0u32 }
     app.in = in
     let dt = std.f32.clamp(in.dt, 0.001, 0.05)
@@ -175,7 +175,7 @@ pub fn drip_update(mut app: App, in: Input, mut lut: [u16], pack: [u32], mut sky
     if app.scene == AIR { app.air.update(f, dt) }
     if app.scene == SHOW {
         app.hear.update(dt)
-        app.show.update(app.heard, f, in.ax, in.ay, app.hear.clap > 0.9, dt, pack, mut sky)
+        app.show.update(app.heard, f, in.ax, in.ay, app.hear.clap > 0.9, dt, mut sky)
         app.gain = app.show.gain
         // Hold anywhere to leave early.
         if app.show.over || (f.held > 1.2 && f.down && !f.moved && app.show.phase < 7u32) { app.go(BEAT) }
@@ -186,9 +186,10 @@ pub fn drip_update(mut app: App, in: Input, mut lut: [u16], pack: [u32], mut sky
     let flash = (app.flash * 11.0).to_u32()
     let gain = (app.gain * 256.0).to_u32()
     if flash != app.shown_flash || gain != app.shown_gain {
+        let reds = gain == app.shown_gain
         app.shown_flash = flash
         app.shown_gain = gain
-        drip.gfx.palette(mut lut, gain, flash)
+        drip.gfx.palette(mut lut, gain, flash, reds)
     }
     if app.scene == MIC || (app.scene == SHOW && app.show.phase == 5u32) { 1u32 } else if app.scene == AIR { 2u32 } else { 0u32 }
 }
@@ -212,7 +213,7 @@ fn nav(app: App, mut ink: [u8], top: i32, art: [u8]) {
 /// Draws one strip of 16 rows, starting at screen row `top`.
 @export("drip_draw")
 @overflow(wrap)
-pub fn drip_draw(app: App, top: i32, mut ink: [u8], art: [u8], pack: [u32], sky: [u8]) {
+pub fn drip_draw(app: App, top: i32, mut ink: [u8], art: [u8], sky: [u8]) {
     if ink.len() != 5888 { return }
     drip.gfx.clear(mut ink, 0u32)
     if app.scene == BEAT { app.beat.draw(app, mut ink, top, art) }
@@ -229,7 +230,7 @@ pub fn drip_draw(app: App, top: i32, mut ink: [u8], art: [u8], pack: [u32], sky:
         let busy = if app.in.scan == 2u32 { b"bluetooth" } else { b"networks " }
         title(app, mut ink, top, art, b"in the air:", busy, app.air.count.to_i32())
     }
-    if app.scene == SHOW { app.show.draw(mut ink, top, app.screens, art, pack, sky) }
+    if app.scene == SHOW { app.show.draw(mut ink, top, app.screens, art, sky) }
     if app.scene != SHOW { nav(app, mut ink, top, art) }
     if app.wipe > 0.0 {
         // A roller of red ink crosses the sheet and takes the old picture with it.

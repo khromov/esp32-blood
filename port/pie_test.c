@@ -176,6 +176,21 @@ static void spread(void) {
   check("spread", 4000, wrong, taken);
 }
 
+static void between(void) {
+  int wrong = 0, taken = 0;
+  for (int k = 0; k < 4000; k++) {
+    noise(strip[0], sizeof strip[0]);
+    for (int i = 0; i < sizeof strip[0]; i++) strip[0][i] &= 127;
+    memcpy(strip[1], strip[0], sizeof strip[0]);
+    const int at = 16 + (k % 9 == 0 ? 4 : 0), n = k & 1 ? 1104 : 736;
+    PieMut a = slice(strip[0] + at, n), b = slice(strip[1] + at, n);
+    forms_between_vector(INST, W(&a)), forms_between_scalar(INST, W(&b));
+    wrong += memcmp(strip[0], strip[1], sizeof strip[0]) != 0;
+    taken += pie_between(W(&a));
+  }
+  check("between", 4000, wrong, taken);
+}
+
 /* Blood's sine and cosine as this C compiler built them, in millionths. */
 static void trig(void) {
   int wrong = 0, rounds = 0;
@@ -188,7 +203,7 @@ void app_main(void) {
   esp_task_wdt_deinit();
   vTaskDelay(pdMS_TO_TICKS(1500)); /* for USB to come up */
   blood_instantiate(&in, NULL);
-  trig(), memory(), dither(), screen_row(), grain_row(), spread(), rows_of("mix_rows", 20000, false), rows_of("sprite_rows", 20000, true), mix_all();
+  trig(), memory(), dither(), screen_row(), grain_row(), spread(), between(), rows_of("mix_rows", 20000, false), rows_of("sprite_rows", 20000, true), mix_all();
   printf("%s\nDONE\n", bad ? "FAILED" : "all the same");
   fflush(stdout), vTaskDelay(pdMS_TO_TICKS(500));
 }

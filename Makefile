@@ -47,7 +47,6 @@ $(B)/part.bin: port/partitions.csv
 	python3 $(HOME)/Library/Arduino15/packages/esp32/hardware/esp32/3.3.11/tools/gen_esp32part.py -q $< $@
 flash: $(B)/drip.bin $(B)/boot.bin $(B)/part.bin
 	esptool --chip esp32s3 --port $(PORT) --baud 921600 write-flash 0x0 $(B)/boot.bin 0x8000 $(B)/part.bin 0x10000 $(B)/drip.bin
-	@cmp -s $(B)/rays.bin $(B)/rays.flashed || echo 'NOTE: the baked rays changed since they were last written: run make flash-rays'
 # Every vector kernel against its Blood code, on the board. It takes the firmware's place: make flash brings that back.
 $(B)/pie_test.elf: $(B)/pie_test.o $(B)/blood.o
 	$(LINK)
@@ -62,9 +61,3 @@ clean:
 $(B)/assets.bin: tools/assets.py
 	uv run tools/assets.py
 src/art.blood: $(B)/assets.bin
-# The ray-traced shots have a partition of their own: written only when they change.
-$(B)/rays.bin: tools/rays.py bake/bake.blood $(B)/assets.bin
-	uv run tools/rays.py
-flash-rays: $(B)/rays.bin
-	esptool --chip esp32s3 --port $(PORT) --baud 921600 write-flash 0x210000 $(B)/rays.bin
-	@cp $(B)/rays.bin $(B)/rays.flashed

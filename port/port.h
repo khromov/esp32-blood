@@ -22,6 +22,19 @@ static inline __attribute__((always_inline)) void hw_lock(void) { portENTER_CRIT
 static inline __attribute__((always_inline)) void hw_unlock(void) { portEXIT_CRITICAL_SAFE(&hw_mux); }
 static inline __attribute__((always_inline)) uint32_t hw_micros(void) { return (uint32_t)esp_timer_get_time(); }
 static inline void hw_delay_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms) + 1); }
+
+/* drip.fast: the FPU's own first guess and one step of Newton. */
+static inline __attribute__((always_inline)) float fpu_rsqrt(float x) {
+  float y, e, h;
+  __asm__("rsqrt0.s %0, %3\n mul.s %2, %3, %0\n const.s %1, 3\n mul.s %2, %2, %1\n msub.s %1, %2, %0\n madd.s %0, %0, %1" : "=&f"(y), "=&f"(e), "=&f"(h) : "f"(x));
+  return y;
+}
+static inline __attribute__((always_inline)) float fpu_over(float x) {
+  float y, e;
+  __asm__("recip0.s %0, %2\n const.s %1, 1\n msub.s %1, %2, %0\n madd.s %0, %0, %1" : "=&f"(y), "=&f"(e) : "f"(x));
+  return y;
+}
+
 uint32_t hw_dma_claim(void);
 uint32_t hw_i2c_probe(uint32_t dev);
 uint32_t hw_i2c_write(uint32_t dev, uint32_t reg, uint32_t value);
