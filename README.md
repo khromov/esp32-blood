@@ -33,3 +33,7 @@ No board? `node sim/sim.mjs out.png --scene 4 --bar 12 --at 1,2` renders the sam
 Look, logo, drum machine and song: [blood-lang.org](https://blood-lang.org/) (MIT, Anomaly). Display pacing:
 [HaloWatch](https://github.com/PopaSpinka/HaloWatch) (MIT, PopaSpinka). Codec setup: Espressif (Apache-2.0). Fonts: Anton,
 OpenMono (OFL). Licence texts are in `assets/`.
+
+## License
+
+[MIT](LICENSE). What is credited above keeps its own licence.
