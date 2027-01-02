@@ -7,6 +7,8 @@ with the chip's 128-bit vector instructions doing the pixels (`port/pie.h`).
 
 ![The show, captured from the board](docs/img/show-on-the-board.png)
 
+[Watch it with sound](docs/demo.mp4): 40 seconds, every frame from the board.
+
 **BOOT button:** swaps the demo and the drum pad. The tabs hold three more scenes: tilt, microphone, wireless.
 
 ## Build
