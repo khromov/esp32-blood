@@ -8,6 +8,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
 #include "esp_random.h"
+#include "esp_rom_crc.h"
 #include "esp_intr_alloc.h"
 #include "esp_private/gdma.h"
 #include "esp_system.h"
@@ -100,6 +101,55 @@ static float *verb, *delay_line; /* PSRAM: read and written in order, so the cac
 static DRAM_ATTR uint8_t sky[16384] __attribute__((aligned(16)));
 #define SKY BLOOD_TO_WASM(sky), sizeof sky
 
+/* ---- filming: tools/film.py asks for a frame at a time, and between two frames no time passes ----
+   A frame is exactly 1/60 s. The synth runs up to it, the app takes one step, the panel is drawn as always, and what the
+   panel was sent goes over USB with the sound. */
+#define PIXELS (STRIPS * STRIP_BYTES / 2)
+#define FILM_BLOCKS 24
+static struct {
+  volatile bool on, picture; /* picture: this frame is wanted, not only its sound */
+  uint32_t n, touch;
+  uint16_t *now, *before, *packed;
+  int16_t *pcm;
+  struct { char mark[4]; uint32_t n, samples, packed, crc; } head;
+  SemaphoreHandle_t go, sound_go, sound_done, done;
+} film;
+
+/* Runs of pixels, each after a word with its length and, in the top two bits, its kind: 0 as four to the left (the dither
+   repeats after four), 1 as in the frame before, 2 as they come. */
+static uint32_t film_pack(void) {
+  const uint16_t *a = film.now, *b = film.before;
+  uint16_t *o = film.packed;
+  int i = 0, from = 0;
+  for (;;) {
+    int l = i, p = i;
+    if (i >= 4) while (l < PIXELS && a[l] == a[l - 4]) l++;
+    while (p < PIXELS && a[p] == b[p]) p++;
+    const int to = l > p ? l : p;
+    if (i < PIXELS && to - i < 3) { i++; continue; }
+    while (from < i) {
+      const int k = i - from < 16383 ? i - from : 16383;
+      *o++ = 2 << 14 | k;
+      memcpy(o, a + from, k * 2), o += k, from += k;
+    }
+    while (from < to) {
+      const int k = to - from < 16383 ? to - from : 16383;
+      *o++ = (l > p ? 0 : 1) << 14 | k, from += k;
+    }
+    if (to >= PIXELS) return (uint8_t *)o - (uint8_t *)film.packed;
+    i = to;
+  }
+}
+
+static void film_write(const void *from, uint32_t n) {
+  for (uint32_t o = 0; o < n; o += 1024) usb_serial_jtag_write_bytes((const uint8_t *)from + o, n - o < 1024 ? n - o : 1024, portMAX_DELAY);
+}
+static void film_send(void) {
+  film_write(&film.head, sizeof film.head);
+  film_write(film.pcm, film.head.samples * 2);
+  film_write(film.packed, film.head.packed);
+}
+
 /* ---- touch and motion: one task owns the slow chips ---- */
 static volatile uint32_t touch_word, fake_touch, fake_until;
 static volatile bool fake_on, boot_down;
@@ -179,8 +229,22 @@ static void audio_task(void *arg) {
   for (int i = 0; i < 40; i++) i2s_channel_write(tx, st, sizeof st, &n, portMAX_DELAY); /* zeros first: no pop */
   gpio_set_direction(PIN_AMP, GPIO_MODE_OUTPUT);
   gpio_set_level(PIN_AMP, 1);
-  uint32_t made = 0, base = sent - 6 * 128;
+  uint32_t made = 0, base = sent - 6 * 128, film_base = 0;
   for (;;) {
+    if (film.on) { /* all that is heard by the middle of the frame, and a little more; none of it goes to the speaker */
+      if (xSemaphoreTake(film.sound_go, pdMS_TO_TICKS(50)) != pdTRUE) continue;
+      if (!film.n) film_base = made;
+      const uint32_t at_frame = film.n * (uint64_t)RATE / 60;
+      film.head.samples = 0;
+      while (made - film_base < at_frame + 267 + 128 && film.head.samples < FILM_BLOCKS * 64) {
+        drip_audio_block(in, BLOOD_TO_WASM(synth), BLOOD_TO_WASM(delay_line), 16384, BLOOD_TO_WASM(verb), 8192, BLOOD_TO_WASM(mono), 64);
+        memcpy(film.pcm + film.head.samples, mono, sizeof mono);
+        film.head.samples += 64, made += 64;
+      }
+      hw_page[73] = film_base + at_frame + 267 - 800; /* the picture looks 800 samples ahead: see src/link.blood */
+      xSemaphoreGive(film.sound_done);
+      continue;
+    }
     const uint32_t t0 = esp_cpu_get_cycle_count();
     drip_audio_block(in, BLOOD_TO_WASM(synth), BLOOD_TO_WASM(delay_line), 16384, BLOOD_TO_WASM(verb), 8192, BLOOD_TO_WASM(mono), 64);
     audio_us += esp_cpu_get_cycle_count() - t0, audio_blocks++;
@@ -246,6 +310,7 @@ static void draw_strips(int core, BloodInstance *in) {
     drip_draw(in, BLOOD_TO_WASM(app), s * 16, BLOOD_TO_WASM(ink[core]), sizeof ink[core], ART, SKY);
     drip_dither(in, BLOOD_TO_WASM(ink[core]), sizeof ink[core] / 4, BLOOD_TO_WASM(lut), 4096, BLOOD_TO_WASM(hw_strips[b]), STRIP_BYTES / 4);
     busy_us[core] += hw_micros() - t0;
+    if (film.picture) memcpy((uint8_t *)film.now + s * STRIP_BYTES, hw_strips[b], STRIP_BYTES);
     while (__atomic_load_n(&job.turn, __ATOMIC_ACQUIRE) != s) xSemaphoreTake(turn_changed[core], 1);
     wait_until(drip_panel_passed(in, job.start, job.period, s * 16));
     drip_panel_send(in, b, s * 16);
@@ -277,6 +342,7 @@ static void step(float dt) {
   if (fake_on && (int32_t)(hw_micros() - fake_until) > 0) fake_on = false;
   i.dt = dt, i.touch = fake_on ? fake_touch : touch_word;
   i.ax = grav[0], i.ay = grav[1], i.az = grav[2], i.scan = air_state, i.boot = boot_down;
+  if (film.on) i.touch = film.touch, i.ax = 0, i.ay = 1, i.az = 0, i.boot = 0; /* held upright, and still */
   if (want_scene >= 0) drip_goto(in, BLOOD_TO_WASM(app), want_scene), want_scene = -1;
   for (int k = 0; k < 4 && xQueueReceive(air_found, &it, 0); k++)
     drip_found(in, BLOOD_TO_WASM(app), BLOOD_TO_WASM(it.name), it.len, it.kind, it.rssi, it.key);
@@ -295,7 +361,15 @@ static void frame_task(void *arg) {
   uint32_t last = 0, frames = 0, missed = 0, fps = 590, report = hw_micros(), worst = 0, up = 0;
   struct { uint32_t count, start, period; } scan;
   for (;;) {
+    const bool filming = film.on;
+    if (filming) {
+      xSemaphoreTake(film.go, portMAX_DELAY);
+      if (!film.on) { last = 0; continue; }
+      xSemaphoreGive(film.sound_go);
+      xSemaphoreTake(film.sound_done, portMAX_DELAY);
+    }
     drip_panel_scan(in, BLOOD_TO_WASM(&scan));
+    if (filming) last = scan.count;
     while (scan.count == last) {
       if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100))) { printf("no TE signal from the panel\n"); break; }
       drip_panel_scan(in, BLOOD_TO_WASM(&scan));
@@ -305,7 +379,7 @@ static void frame_task(void *arg) {
     const uint32_t passes = last ? scan.count - last : 1;
     last = scan.count;
     const uint32_t t0 = hw_micros();
-    step(passes * scan.period * 1e-6f);
+    step(filming ? 1 / 60.0f : passes * scan.period * 1e-6f);
     up += hw_micros() - t0;
     job.start = scan.start, job.period = scan.period;
     job.turn = 0;
@@ -313,6 +387,7 @@ static void frame_task(void *arg) {
     xSemaphoreGive(helper_go);
     draw_strips(1, in);
     xSemaphoreTake(helper_done, portMAX_DELAY);
+    if (filming) xSemaphoreGive(film.done);
     const uint32_t took = hw_micros() - t0;
     if (took > worst) worst = took;
     frames++;
@@ -354,7 +429,40 @@ static void frame_task(void *arg) {
   }
 }
 
-/* ---- serial console: "scene 0-4", "bar N", "boot" (press it), "bench", "tap X Y [MS]", "shot", "quiet", "stats" ---- */
+static void film_frame(uint32_t touch, bool picture) {
+  static bool talks;
+  if (!film.pcm) {
+    film.now = heap_caps_malloc(PIXELS * 2, MALLOC_CAP_SPIRAM), film.before = heap_caps_malloc(PIXELS * 2, MALLOC_CAP_SPIRAM);
+    film.packed = heap_caps_malloc(PIXELS * 2 + 256, MALLOC_CAP_SPIRAM), film.pcm = heap_caps_malloc(FILM_BLOCKS * 128, MALLOC_CAP_SPIRAM);
+    film.go = xSemaphoreCreateBinary(), film.sound_go = xSemaphoreCreateBinary();
+    film.sound_done = xSemaphoreCreateBinary(), film.done = xSemaphoreCreateBinary();
+  }
+  if (!film.on) {
+    talks = verbose, verbose = false;
+    vTaskDelay(pdMS_TO_TICKS(30));
+    memset(film.before, 0, PIXELS * 2);
+    memset(mic_ring, 0, sizeof mic_ring);
+    memcpy(film.head.mark, "FILM", 4);
+    film.n = 0, film.on = true;
+  }
+  const bool last = touch == ~0u;
+  film.touch = last ? 0 : touch, film.picture = picture;
+  xSemaphoreGive(film.go);
+  xSemaphoreTake(film.done, portMAX_DELAY);
+  film.head.n = film.n++;
+  film.head.packed = picture ? film_pack() : 0;
+  film.head.crc = esp_rom_crc32_le(0, (uint8_t *)film.pcm, film.head.samples * 2);
+  if (picture) {
+    film.head.crc = esp_rom_crc32_le(film.head.crc, (uint8_t *)film.now, PIXELS * 2);
+    uint16_t *const old = film.before;
+    film.before = film.now, film.now = old;
+  }
+  film_send();
+  if (last) film.on = film.picture = false, verbose = talks, xSemaphoreGive(film.go); /* the last one */
+}
+
+/* ---- serial console: "scene 0-4", "bar N", "boot" (press it), "bench", "tap X Y [MS]", "shot", "quiet", "stats", and
+   "film TOUCH PICTURE" (hex, 0 or 1) with "film again" ---- */
 static void console_task(void *arg) {
   static char line[64];
   int n = 0;
@@ -364,9 +472,12 @@ static void console_task(void *arg) {
     if (c != '\n' && c != '\r') { if (n < 63) line[n++] = c; continue; }
     line[n] = 0, n = 0;
     int a, b, ms = 60;
+    unsigned word;
     if (sscanf(line, "scene %d", &a) == 1) hw_page[75] = 0, want_scene = a;
     else if (sscanf(line, "bar %d", &a) == 1) hw_page[75] = a, want_scene = 4; /* the show from bar A (0 to 18) */
     else if (sscanf(line, "tap %d %d %d", &a, &b, &ms) >= 2) fake_touch = 0x80000000u | a << 16 | b, fake_until = hw_micros() + ms * 1000, fake_on = true;
+    else if (sscanf(line, "film %x %d", &word, &a) == 2) film_frame(word, a);
+    else if (!strcmp(line, "film again")) film_send();
     else if (!strcmp(line, "boot")) fake_boot = 12;
     else if (!strcmp(line, "bench")) want_bench = true;
     else if (!strcmp(line, "quiet")) verbose = false;

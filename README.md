@@ -22,6 +22,8 @@ make flash
 
 `make test-pie` checks the vector code against the Blood it stands for, on the board.
 
+`python3 tools/film.py PORT demo.mp4` films the show and the drum pad off the board, frame by frame, with sound (needs `ffmpeg`).
+
 No board? `node sim/sim.mjs out.png --scene 4 --bar 12 --at 1,2` renders the same code on your computer.
 
 ## Credits
